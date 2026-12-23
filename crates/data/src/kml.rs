@@ -14,43 +14,12 @@ use std::collections::{HashMap, HashSet};
 use roxmltree::{Node, ParsingOptions};
 use rustgis_geom::Coord;
 
-use crate::xml::{LeftOut, count_elements, left_out_list};
 use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
 /// Most extended-data columns (distinct names) a document gets.
 const MAX_KEYS: usize = 256;
 /// Deepest nesting of folders and multi-geometries followed.
 const MAX_DEPTH: usize = 64;
-
-/// The elements of a placemark, and of a `gx:Track`, that say something of the place and aren't
-/// read. How Google Earth shows it (`visibility`, `open`, `LookAt`, `Camera`, `Region`) isn't
-/// among them: it says nothing of the place itself.
-const PLACEMARK_DETAILS: [&str; 10] =
-    ["TimeStamp", "TimeSpan", "address", "AddressDetails", "phoneNumber", "Snippet", "snippet", "link", "author", "Metadata"];
-const TRACK_DETAILS: [&str; 3] = ["when", "angles", "ExtendedData"];
-
-/// Whether text holds anything but spaces.
-fn filled(text: Option<&str>) -> bool {
-    text.is_some_and(|t| !t.trim().is_empty())
-}
-
-/// Whether an element holds anything: text, or the address of a link. Some programs write an
-/// empty `Snippet` on every placemark.
-fn holds_something(n: &Node) -> bool {
-    filled(n.attribute("href")) || n.descendants().any(|t| t.is_text() && filled(t.text()))
-}
-
-/// Whether a `NetworkLink` names a file: its `Link` (`Url` before KML 2.2) has an `href` with
-/// text of its own. Only the children of each are looked at: an icon in its style is another
-/// address, and elements nested in one another are then read once, however deep a file nests
-/// them.
-fn names_a_file(link: &Node) -> bool {
-    link.children()
-        .filter(|l| l.is_element() && matches!(local(l), "Link" | "Url"))
-        .flat_map(|l| l.children())
-        .filter(|h| h.is_element() && local(h) == "href")
-        .any(|h| h.children().any(|t| t.is_text() && filled(t.text())))
-}
 
 /// How a KML style draws: colours as RGBA.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -117,8 +86,6 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<Layer>> {
         string_keys: Default::default(),
         skipped: 0,
         geometry_losses: GeometryLosses::default(),
-        left_out: LeftOut::new(),
-        network_links: 0,
     };
     r.collect_styles(doc.root());
     r.walk(doc.root(), &schema_strings(doc.root()), &mut Vec::new(), 0);
@@ -255,10 +222,6 @@ struct Reader {
     duplicate_placemarks: usize,
     skipped: usize,
     geometry_losses: GeometryLosses,
-    /// Details of the placemarks kept that aren't read.
-    left_out: LeftOut,
-    /// Links to other KML files, which aren't opened.
-    network_links: usize,
 }
 
 /// Resolve an explicit XML Schema string type by namespace, independent of the chosen prefix.
@@ -474,8 +437,6 @@ struct Parts {
     /// An altitude other than 0 was dropped from the points, lines or polygons.
     zm: [Cell<bool>; 3],
     losses: GeometryLosses,
-    /// Details of the tracks kept that aren't read.
-    left_out: LeftOut,
 }
 
 /// Adds a geometry element's parts to `out` (MultiGeometry flattened, to `MAX_DEPTH`), marking
@@ -577,7 +538,6 @@ fn geometry(n: &Node, out: &mut Parts, depth: usize) {
             if c.len() >= 2 {
                 out.zm[1].set(out.zm[1].get() || alt);
                 out.lines.push(c);
-                count_elements(n, "track", |c| TRACK_DETAILS.contains(&local(c)) && holds_something(c), &mut out.left_out);
             } else if has_coordinates {
                 out.losses.short_lines += 1;
             }
@@ -684,8 +644,6 @@ impl Reader {
                 "Placemark" => self.placemark(&c, strings, folders),
                 // Pictures, read by `ground_overlays`.
                 "GroundOverlay" => {}
-                // One without an address names no file.
-                "NetworkLink" if names_a_file(&c) => self.network_links += 1,
                 "kml" => self.walk(c, strings, folders, depth + 1),
                 _ => {}
             }
@@ -791,10 +749,6 @@ impl Reader {
         }
         if any {
             self.geometry_losses.add(&losses);
-            count_elements(pm, "placemark", |c| PLACEMARK_DETAILS.contains(&local(c)) && holds_something(c), &mut self.left_out);
-            for (k, n) in parts.left_out {
-                *self.left_out.entry(k).or_default() += n;
-            }
         }
         if !any {
             self.skipped += 1;
@@ -903,24 +857,6 @@ impl Reader {
             // The notes go with the first layer only.
             if i == 0 {
                 self.geometry_losses.report(name, &mut report);
-                if !self.left_out.is_empty() {
-                    report.messages.push(crate::loss::Note::loss(
-                        crate::loss::LossCode::DroppedElement,
-                        format!("{name}: KML details this reader doesn't keep were left out: {}", left_out_list(&self.left_out)),
-                    ));
-                }
-                if self.network_links > 0 {
-                    let what = if self.network_links == 1 {
-                        "link to another KML file (NetworkLink) was left out; the file it names"
-                    } else {
-                        "links to other KML files (NetworkLink) were left out; the files they name"
-                    };
-                    let verb = if self.network_links == 1 { "isn't" } else { "aren't" };
-                    report.messages.push(crate::loss::Note::loss(
-                        crate::loss::LossCode::DroppedElement,
-                        format!("{name}: {} {what} {verb} read", self.network_links),
-                    ));
-                }
                 report.skipped = self.skipped;
                 if self.skipped > 0 {
                     report.messages.push(crate::loss::Note::loss(
