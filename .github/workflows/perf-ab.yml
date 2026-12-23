@@ -1,0 +1,109 @@
+# Fork-only measuring workflow. Not part of any pull request. Builds release command lines for a
+# base commit and several candidate commits, then times each case base against candidate.
+name: perf-ab
+on:
+  push:
+    branches: [bench/perf-harness]
+permissions:
+  contents: read
+concurrency:
+  group: perf-ab
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  build:
+    name: build ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: base, sha: 35209f5602671706b2d5354436813141d9ce60b0 }
+          - { name: near-lower-bound, sha: ba3676a77afc5d21a1f29f36c70d088335bda96e }
+          - { name: extent-index-outlier, sha: cde302f71692a6df465ad14dbd7e77c7ed7053b8 }
+          - { name: summarize-lines-shares, sha: 8dd2ed14b94a39042d7aee88e22a5e347b424272 }
+          - { name: text-compare-fold, sha: dd3a2b76ce75fcdc808b6bff9df7d240f96f9b4e }
+          - { name: calc-preview-cache, sha: c6e87c016e736d9fc14b1d7ec1146b88c8c4ab58 }
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: harness }
+      - uses: actions/checkout@v4
+        with: { path: src, ref: "${{ matrix.sha }}", fetch-depth: 0 }
+      - name: Add the timing examples
+        run: |
+          mkdir -p src/crates/data/examples src/crates/engine/examples
+          cp harness/perf/examples/text_compare_fold.rs src/crates/data/examples/
+          cp harness/perf/examples/calc_preview.rs src/crates/engine/examples/
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+          shared-key: perf-ab
+          save-if: ${{ matrix.name == 'base' }}
+      - name: Build the command line
+        working-directory: src
+        env: { RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold" }
+        run: cargo build --release --locked -p rustgis-cli
+      - name: Build the examples
+        if: matrix.name == 'base' || matrix.name == 'text-compare-fold' || matrix.name == 'calc-preview-cache'
+        working-directory: src
+        env: { RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold" }
+        run: |
+          mkdir -p ../out
+          cargo build --release --locked -p rustgis-data --example text_compare_fold 2>&1 | tail -40 && cp target/release/examples/text_compare_fold ../out/ || echo "text_compare_fold example failed to build" | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo build --release --locked -p rustgis-engine --example calc_preview 2>&1 | tail -40 && cp target/release/examples/calc_preview ../out/ || echo "calc_preview example failed to build" | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: mkdir -p out && cp src/target/release/rustgis-cli out/
+      - uses: actions/upload-artifact@v4
+        with: { name: "bin-${{ matrix.name }}", path: out, retention-days: 5 }
+  measure:
+    name: measure ${{ matrix.case }}
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [near-lower-bound, extent-index-outlier, summarize-lines-shares, text-compare-fold, calc-preview-cache, base-vs-base]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: bin-base, path: bin/base }
+      - uses: actions/download-artifact@v4
+        if: matrix.case != 'base-vs-base'
+        with: { name: "bin-${{ matrix.case }}", path: bin/cand }
+      - name: Machine
+        run: |
+          nproc; lscpu | grep -E "Model name|^CPU\(s\)"; free -g | head -2; python3 --version
+          chmod +x bin/*/* || true
+          [ -d bin/cand ] || cp -r bin/base bin/cand
+      - name: Command-line case
+        run: |
+          {
+            echo "## ${{ matrix.case }}"
+            echo; echo '```'; lscpu | grep -E "Model name"; nproc; echo '```'
+          } >> result.md
+          if [ "${{ matrix.case }}" = base-vs-base ]; then
+            for c in perf/cases/*.py; do python3 "$c" --base bin/base/rustgis-cli --cand bin/cand/rustgis-cli --work "$RUNNER_TEMP/w" --reps 3 2>&1 | tee -a result.md; rm -rf "$RUNNER_TEMP/w"; done
+          elif [ -f "perf/cases/${{ matrix.case }}.py" ]; then
+            python3 "perf/cases/${{ matrix.case }}.py" --base bin/base/rustgis-cli --cand bin/cand/rustgis-cli --work "$RUNNER_TEMP/w" --reps 5 2>&1 | tee -a result.md
+          fi
+      - name: Example case
+        if: matrix.case == 'text-compare-fold' || matrix.case == 'calc-preview-cache'
+        run: |
+          ex=text_compare_fold; [ "${{ matrix.case }}" = calc-preview-cache ] && ex=calc_preview
+          for round in 1 2 3; do
+            for who in base cand; do
+              echo; echo "#### $ex, $who, round $round"; echo
+              if [ -x "bin/$who/$ex" ]; then "bin/$who/$ex"; else echo "no $ex binary for $who"; fi
+            done
+          done 2>&1 | tee -a result.md
+      - run: cat result.md >> "$GITHUB_STEP_SUMMARY"
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "result-${{ matrix.case }}", path: result.md, retention-days: 30 }
