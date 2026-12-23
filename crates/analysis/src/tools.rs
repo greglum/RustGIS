@@ -9068,7 +9068,8 @@ struct SummarizeZone {
 
 /// One feature's matches against zones, produced by a worker thread in [`count_points_with_limit`].
 struct FeatureSummaryMatch {
-    /// `(zone_index_in_zones, ground_measure_m_or_nan, share)` for each zone this feature meets.
+    /// `(zone_index_in_zones, ground_measure_m_or_nan, share)` for each zone this feature meets;
+    /// a line's share is 0 where the run has no weighted SUM to use it.
     met: Vec<(usize, f64, f64)>,
     /// True when this feature had no valid geometry of the summary layer's kind and was left out.
     left_out: bool,
@@ -9342,7 +9343,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                 if kind == SummaryKind::Polygons {
                     summarize_polygon_feature(pts, r, &zones, &index, cand_buf, to, own_plane)
                 } else {
-                    summarize_line_feature(pts, r, &zones, &index, cand_buf, to)
+                    summarize_line_feature(pts, r, &zones, &index, cand_buf, to, num_w_sums > 0)
                 }
             }
         })?;
@@ -9908,6 +9909,27 @@ fn path_length(g: &Geometry, step: f64, to_lonlat: &rustgis_data::raster::Reproj
     Ok((total > 0.0 && total.is_finite()).then_some(total))
 }
 
+/// Whether [`path_length`] gives the line `g` a length, for a run that needs no more than that. In
+/// longitude/latitude the first step with a length settles it: between vertices that have a place,
+/// every step has one ([`crate::convert::from_plane`] stays within ±90°). In a projected system any
+/// step may have none, so the whole path is measured.
+fn path_has_length(g: &Geometry, step: f64, to_lonlat: &rustgis_data::raster::Reprojection) -> Result<bool, String> {
+    if !to_lonlat.is_identity() {
+        return Ok(path_length(g, step, to_lonlat)?.is_some());
+    }
+    let Geometry::Line(parts) = g else { return Ok(false) };
+    for (i, w) in parts.iter().flat_map(|p| p.windows(2)).enumerate() {
+        if (i + 1).is_multiple_of(CHECK_EVERY) {
+            crate::control::check()?;
+        }
+        let Geometry::Line(path) = along_path(&Geometry::Line(vec![w.to_vec()]), step) else { continue };
+        if path.iter().flat_map(|p| p.windows(2)).any(|s| ground_line_length(&Geometry::Line(vec![s.to_vec()])) > 0.0) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The line `g` with each segment cut into steps of at most `step` in the run's plane (at most
 /// [`PATH_STEPS`] a segment), each step straight in the plane as the overlay clips it, so that
 /// measured on the ground it follows the overlay's path rather than the shortest way between its
@@ -10053,6 +10075,8 @@ fn summarize_polygon_feature(
 }
 
 /// Clips one line summary feature against all candidate zones, returning `(zone_idx, ground_length_m, share)`.
+/// The shares, which take hundreds of geodesics a line, are measured only with `shares`: a weighted
+/// SUM alone uses them. Each is 0 without it.
 fn summarize_line_feature(
     pts: &Dataset,
     r: usize,
@@ -10060,6 +10084,7 @@ fn summarize_line_feature(
     index: &ExtentIndex,
     cand_buf: &mut Vec<usize>,
     to_lonlat: &rustgis_data::raster::Reprojection,
+    shares: bool,
 ) -> Result<FeatureSummaryMatch, String> {
     let Some(g) = pts.features.geometry(r).filter(|g| has_line_shape(g)) else {
         return Ok(FeatureSummaryMatch { met: Vec::new(), left_out: true, unplaced: false, unresolved: false });
@@ -10082,10 +10107,11 @@ fn summarize_line_feature(
     // stay as Calculate Geometry measures them.
     let step = ext.width().max(ext.height()) / f64::from(PATH_STEPS);
     let path_len = |part: &Geometry| path_length(part, step, to_lonlat);
-    let whole_path_len = if whole_ground_len.is_some() { path_len(g)? } else { None };
+    let whole_path_len = if shares && whole_ground_len.is_some() { path_len(g)? } else { None };
+    let has_path = if shares { whole_path_len.is_some() } else { whole_ground_len.is_some() && path_has_length(g, step, to_lonlat)? };
     // No length along the map's path either (a line from -180° to 180° has none between its ends
     // on the ground, but goes round the map): nothing to share out.
-    if whole_ground_len.is_some() && whole_path_len.is_none() {
+    if whole_ground_len.is_some() && !has_path {
         return Ok(FeatureSummaryMatch { met: Vec::new(), left_out: true, unplaced: false, unresolved: false });
     }
     let mut met = Vec::new();
@@ -10098,9 +10124,9 @@ fn summarize_line_feature(
             Some((piece, _)) => match to_lonlat_checked(to_lonlat, &piece) {
                 Some(ll) => {
                     let len = ground_line_length(&ll);
-                    let share = match (path_len(&piece)?, whole_path_len) {
-                        (Some(part), Some(whole)) => (part / whole).min(1.0),
-                        _ => 0.0,
+                    let share = match whole_path_len {
+                        Some(whole) => path_len(&piece)?.map_or(0.0, |part| (part / whole).min(1.0)),
+                        None => 0.0,
                     };
                     if len > 0.0 && len.is_finite() { Some((len, share)) } else { None }
                 }
