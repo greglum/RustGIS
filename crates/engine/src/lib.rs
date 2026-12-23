@@ -4153,23 +4153,11 @@ impl Session {
                 {
                     address_errors.push(&error, layer.name.clone());
                 }
-                // Values in date fields that weren't dates, once for a layer read in place.
+                // Values its views couldn't read or rounded, each kind once for a layer read in place.
+                // The note says which kind and in which fields, so nothing here names one (#5552).
                 let (unread, rounded) = layer.source.as_mut().map(|source| source.take_unread_dates()).unwrap_or_default();
-                if let Some(note) = unread {
-                    dates.push(note.map_text(|note| {
-                        format!(
-                            "{}: some values in its date fields aren't dates and show as empty (Load All Features counts them all); so far, {note}",
-                            layer.name
-                        )
-                    }));
-                }
-                if let Some(note) = rounded {
-                    dates.push(note.map_text(|note| {
-                        format!(
-                            "{}: some date-times in it have digits past the microsecond and are rounded (Load All Features counts them all); so far, {note}",
-                            layer.name
-                        )
-                    }));
+                for note in unread.into_iter().chain(rounded) {
+                    dates.push(note.map_text(|note| format!("{}: so far, {note} (Load All Features counts them all)", layer.name)));
                 }
                 if let Some(note) = layer.source.as_mut().and_then(|source| source.take_null_text()) {
                     dates.push(note.map_text(|note| {

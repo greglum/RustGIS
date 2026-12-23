@@ -527,6 +527,44 @@ pub fn add_unread_dates(counts: &mut Vec<usize>, more: &[usize]) {
     }
 }
 
+/// What the notes of [`Batch::unread_dates`] and [`Batch::rounded_dates`] call the values a field
+/// counts ([`unread_dates_note`], [`rounded_dates_note`]). A notice said once for each kind tells
+/// them apart by it ([`counts_unsaid`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountedKind {
+    Dates,
+    YesNo,
+    Numbers,
+}
+
+impl CountedKind {
+    /// The kind a field of type `ty` counts.
+    pub fn of(ty: crate::FieldType) -> Self {
+        match ty {
+            crate::FieldType::Boolean => Self::YesNo,
+            crate::FieldType::Integer | crate::FieldType::Double => Self::Numbers,
+            // A text field counts dates a mixed column held ([`crate::sheets`]).
+            crate::FieldType::Text | crate::FieldType::Date | crate::FieldType::DateTime => Self::Dates,
+        }
+    }
+}
+
+/// `counts` ([`Batch::unread_dates`], [`Batch::rounded_dates`]) without those of the kinds in
+/// `said`, which the kinds it still counts then join: what a notice said once for each kind has
+/// left to say. A count past the fields is of dates, as [`unread_dates_note`] words one.
+pub fn counts_unsaid(fields: &[crate::Field], mut counts: Vec<usize>, said: &mut Vec<CountedKind>) -> Vec<usize> {
+    let before = said.clone();
+    for (k, n) in counts.iter_mut().enumerate() {
+        let kind = fields.get(k).map_or(CountedKind::Dates, |f| CountedKind::of(f.ty));
+        if before.contains(&kind) {
+            *n = 0;
+        } else if *n > 0 && !said.contains(&kind) {
+            said.push(kind);
+        }
+    }
+    counts
+}
+
 /// What a read says of values in date fields that weren't dates ([`Batch::unread_dates`]), naming
 /// the first five fields. `None` when there were none.
 pub fn unread_dates_note(fields: &[crate::Field], counts: &[usize]) -> Option<crate::loss::Note> {
@@ -538,11 +576,10 @@ pub fn unread_dates_note(fields: &[crate::Field], counts: &[usize]) -> Option<cr
     // blob that isn't a number ([`number_text`]), a blob.
     let mut kinds: Vec<&str> = Vec::new();
     for (f, _) in fields.iter().zip(counts).filter(|(_, n)| **n > 0) {
-        let kind = match f.ty {
-            crate::FieldType::Boolean => "yes/no values",
-            crate::FieldType::Integer | crate::FieldType::Double => "numbers",
-            // A text field counts dates a mixed column held ([`crate::sheets`]).
-            crate::FieldType::Text | crate::FieldType::Date | crate::FieldType::DateTime => "dates",
+        let kind = match CountedKind::of(f.ty) {
+            CountedKind::YesNo => "yes/no values",
+            CountedKind::Numbers => "numbers",
+            CountedKind::Dates => "dates",
         };
         if !kinds.contains(&kind) {
             kinds.push(kind);
