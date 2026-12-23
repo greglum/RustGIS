@@ -9927,7 +9927,7 @@ fn path_has_length(g: &Geometry, step: f64, to_lonlat: &rustgis_data::raster::Re
             return Ok(true);
         }
     }
-    Ok(false)
+    Ok(true)
 }
 
 /// The line `g` with each segment cut into steps of at most `step` in the run's plane (at most
