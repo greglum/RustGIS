@@ -9,6 +9,7 @@
 use roxmltree::{Node, ParsingOptions};
 use rustgis_geom::Coord;
 
+use crate::xml::{LeftOut, count_elements, left_out_list};
 use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
 /// GeoRSS file types (feeds are often plain `.xml`, which is read when its contents say so).
@@ -176,6 +177,35 @@ fn attrs(item: &Node) -> Vec<Value> {
     [child_text(item, "title"), link, desc, date, id, category].into_iter().map(|v| v.map(Value::Text).unwrap_or_default()).collect()
 }
 
+/// The child elements read from an item, by their names without a namespace as [`attrs`] and
+/// [`place`] look them up: its fields, in RSS's and Atom's spellings, and what gives its place.
+const FIELD_ELEMENTS: [&str; 12] =
+    ["title", "link", "description", "summary", "content", "pubDate", "updated", "published", "date", "guid", "id", "category"];
+const PLACE_ELEMENTS: [&str; 9] = ["point", "line", "polygon", "box", "where", "Point", "lat", "long", "lon"];
+
+/// Whether text holds anything but spaces.
+fn filled(text: &str) -> bool {
+    !text.trim().is_empty()
+}
+
+/// Whether an element holds anything: text, or an attribute's value (an `enclosure`'s address),
+/// its own or of an element inside it. An empty element has nothing to leave out.
+fn holds_something(n: &Node) -> bool {
+    n.descendants().any(|d| if d.is_text() { d.text().is_some_and(filled) } else { d.attributes().any(|a| filled(a.value())) })
+}
+
+/// Counts, by name, the child elements of an item that aren't read and hold something, and so
+/// are left out of what is read: `elev`, `author`, `enclosure` and the like. An Atom entry is an
+/// item here too, as in the notices beside this one.
+fn count_left_out(item: &Node, left_out: &mut LeftOut) {
+    count_elements(
+        item,
+        "item",
+        |c| !FIELD_ELEMENTS.contains(&local(c)) && !PLACE_ELEMENTS.contains(&local(c)) && holds_something(c),
+        left_out,
+    );
+}
+
 /// Reads a GeoRSS feed into its points, lines and polygons layers (those with items).
 pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>> {
     let name = std::path::Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("feed").to_string();
@@ -194,6 +224,8 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
     ];
     let mut excess_points = 0usize;
     let (mut skipped, mut without, mut lost_holes) = (0usize, 0usize, 0usize);
+    // Details of items that are kept, left out because this reader doesn't read them.
+    let mut left_out = LeftOut::new();
     for item in root.descendants().filter(|n| n.is_element() && matches!(local(n), "item" | "entry")) {
         match place(&item, &mut lost_holes, &mut excess_points) {
             Ok(Some(g)) => {
@@ -204,6 +236,7 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
                 };
                 if let Some(ds) = layers.get_mut(i) {
                     ds.push_next(Some(g), attrs(&item));
+                    count_left_out(&item, &mut left_out);
                 }
             }
             Ok(None) => without += 1,
@@ -237,6 +270,12 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
             format!("{lost_holes} holes in polygons were unreadable and left out")
         };
         report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedRing, what));
+    }
+    if !left_out.is_empty() {
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedElement,
+            format!("{name}: GeoRSS details this reader doesn't keep were left out: {}", left_out_list(&left_out)),
+        ));
     }
     // What the file as a whole said goes with its first layer only.
     let out: Vec<(Dataset, ReadReport)> = layers
