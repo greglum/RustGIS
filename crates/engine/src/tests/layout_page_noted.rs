@@ -71,14 +71,14 @@ fn dates_a_copy_could_not_read_are_said_once() {
             read(copy.maps_mut());
             s.land_noted(&mut copy);
         }
-        assert_eq!(said(&s, mark, "aren't dates"), times, "bad: {bad}");
+        assert_eq!(said(&s, mark, "isn't a date"), times, "bad: {bad}");
         // The map view's own read of the same rows, and the next page's copy, say nothing more.
         read(&mut s.project.maps);
         s.notice_landed_rasters();
         let mut next = s.page_maps();
         read(next.maps_mut());
         s.land_noted(&mut next);
-        assert_eq!(said(&s, mark, "aren't dates"), times, "bad: {bad}");
+        assert_eq!(said(&s, mark, "isn't a date"), times, "bad: {bad}");
     }
 }
 
@@ -93,10 +93,10 @@ fn dates_a_copy_read_of_a_source_the_map_view_had_not_opened_are_said() {
     let mut copy = s.page_maps();
     read(copy.maps_mut());
     s.land_noted(&mut copy);
-    assert_eq!(said(&s, mark, "aren't dates"), 1);
+    assert_eq!(said(&s, mark, "isn't a date"), 1);
     read(&mut s.project.maps);
     s.notice_landed_rasters();
-    assert_eq!(said(&s, mark, "aren't dates"), 1);
+    assert_eq!(said(&s, mark, "isn't a date"), 1);
 }
 
 #[test]
@@ -222,7 +222,7 @@ fn nothing_is_taken_from_a_copy_read_before_the_file_was_written() {
     // Nothing lands because the command moved the project's revision on past the copy's; the
     // notes forgotten above are what the next copy's read says again.
     s.land_noted(&mut copy);
-    assert_eq!(said(&s, mark, "aren't dates"), 0);
+    assert_eq!(said(&s, mark, "isn't a date"), 0);
 }
 
 /// A change a command makes, as far as a copy of the maps can tell.
@@ -255,9 +255,9 @@ fn nothing_noted_is_taken_from_a_copy_made_before_a_write_that_was_undone() {
     assert!(s.undo());
     let mark = s.notice_mark();
     s.land_noted(&mut copy);
-    assert_eq!(said(&s, mark, "aren't dates"), 0);
+    assert_eq!(said(&s, mark, "isn't a date"), 0);
     page(&mut s);
-    assert_eq!(said(&s, mark, "aren't dates"), 1);
+    assert_eq!(said(&s, mark, "isn't a date"), 1);
 }
 
 #[test]
@@ -272,9 +272,9 @@ fn a_copy_made_before_a_command_gives_back_nothing() {
     let mark = s.notice_mark();
     s.land_noted(&mut copy);
     assert!(!s.project.maps[0].layers[0].source.as_ref().unwrap().is_open());
-    assert_eq!(said(&s, mark, "aren't dates"), 0);
+    assert_eq!(said(&s, mark, "isn't a date"), 0);
     page(&mut s);
-    assert_eq!(said(&s, mark, "aren't dates"), 1);
+    assert_eq!(said(&s, mark, "isn't a date"), 1);
 }
 
 #[test]
@@ -312,7 +312,7 @@ fn nothing_is_taken_from_a_copy_of_a_source_opened_anew_since() {
     layer.source.as_mut().unwrap().reopen(&fields).unwrap();
     let mark = s.notice_mark();
     s.land_noted(&mut copy);
-    assert_eq!(said(&s, mark, "aren't dates"), 0);
+    assert_eq!(said(&s, mark, "isn't a date"), 0);
 }
 
 /// A project of one streamed layer with a ring whose area is ambiguous, labelled with it.

@@ -4907,6 +4907,41 @@ mod tests {
         }
     }
 
+    /// Each kind of value a view read couldn't read (a date, a yes/no value, a number) is said
+    /// once: saying one doesn't silence another that a later read finds, and a kind said isn't said
+    /// again. The same for the kinds it rounds (#5552).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn unread_values_of_each_kind_are_said_once() {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value};
+        let fields = vec![Field::new("at", FieldType::DateTime), Field::new("ha", FieldType::Double), Field::new("ok", FieldType::Boolean)];
+        let mut ds = Dataset::new("mixed", GeometryType::Point, fields);
+        ds.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![Value::Null, Value::Null, Value::Null]);
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let mut source = super::SourceLayer { file_name: Some("mixed.fgb".into()), embedded: Some(bytes), ..Default::default() };
+        source.open().unwrap();
+        source.wait_open(std::time::Duration::from_secs(5)).unwrap();
+        assert!(source.is_open(), "{:?}", source.error);
+        // What a read of the window at `x` makes it say, of values it couldn't read and of ones it rounded.
+        let mut said = |x: f64, unread: &[usize], rounded: &[usize]| {
+            source.saw_unread_dates(&rustgis_geom::Extent::new(x, 0.0, x + 1.0, 1.0), unread, rounded);
+            let (unread, rounded) = source.take_unread_dates();
+            (unread.map(|n| n.text), rounded.map(|n| n.text))
+        };
+        // The rows first viewed hold numbers that aren't numbers.
+        assert_eq!(said(0.0, &[0, 2, 0], &[]), (Some("2 values aren't numbers and were read as empty, in 'ha'".to_string()), None));
+        // A date and a yes/no value found further on are still said, without the numbers again.
+        assert_eq!(said(2.0, &[1, 5, 0], &[]), (Some("1 value isn't a date and was read as empty, in 'at'".to_string()), None));
+        assert_eq!(said(4.0, &[3, 3, 1], &[]), (Some("1 value isn't yes or no and was read as empty, in 'ok'".to_string()), None));
+        assert_eq!(said(6.0, &[9, 9, 9], &[]), (None, None));
+        // Rounded values likewise: a number, then a date-time, then neither again.
+        let rounded = said(8.0, &[], &[0, 1, 0]).1.unwrap_or_default();
+        assert!(rounded.starts_with("1 number was rounded") && rounded.ends_with("in 'ha'"), "{rounded}");
+        let rounded = said(10.0, &[], &[2, 4, 0]).1.unwrap_or_default();
+        assert!(rounded.starts_with("2 date-times were rounded") && rounded.ends_with("in 'at'"), "{rounded}");
+        assert_eq!(said(12.0, &[9, 9, 9], &[9, 9, 0]), (None, None));
+    }
+
     /// A window read again replaces its counts; another window adds to them; a clean re-read
     /// clears its own; past the windows kept apart, counts add up and nothing panics.
     #[test]
