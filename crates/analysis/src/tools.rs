@@ -7414,7 +7414,7 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
         storage.charge(selectors.len().saturating_mul(std::mem::size_of::<Extent>()))?;
         // Over the whole layer, strays too: a finer grid holds more bytes, and gives the candidates in
         // another order, so a run within both limits could go past one.
-        let index = ExtentIndex::build(selectors.iter().map(|(_, ext, _)| *ext), false, || Ok::<(), String>(()))?;
+        let index = ExtentIndex::build(selectors.iter().map(|(_, ext, _)| *ext), false, crate::control::check)?;
         // The selectors reaching each pole, where they meet whatever else reaches it (#1033).
         let at_poles = AtPoles::new(selectors.iter().map(|(_, _, at)| *at));
         storage.charge(index.storage_bytes().saturating_add(at_poles.storage_bytes()))?;
