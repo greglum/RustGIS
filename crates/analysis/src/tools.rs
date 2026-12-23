@@ -20930,6 +20930,100 @@ mod tests {
         }
     }
 
+    /// Only a weighted SUM uses a line's share of a zone. Asking for one changes nothing else: the
+    /// counts, lengths, group table, messages and losses are those of a run with no statistic, with
+    /// a weighted MEAN, or with whole values, in longitude/latitude and in a projected system,
+    /// lines with no length on the ground or along the map's path included.
+    #[test]
+    fn summarize_within_lines_are_the_same_with_and_without_shares() {
+        fn line(parts: &[&[(f64, f64)]]) -> Option<Geometry> {
+            Some(Geometry::Line(parts.iter().map(|p| p.iter().map(|&(x, y)| Coord::new(x, y)).collect()).collect()))
+        }
+        let layers = |boxes: &[[f64; 4]], geometries: Vec<Option<Geometry>>| -> HashMap<String, Dataset> {
+            let mut zones = Dataset::new("zones", GeometryType::Polygon, vec![Field::new("z", FieldType::Integer)]);
+            for (i, &[x0, y0, x1, y1]) in boxes.iter().enumerate() {
+                let ring = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)].map(|(x, y)| Coord::new(x, y)).to_vec();
+                zones.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Int(i as i64)]);
+            }
+            let fields = vec![Field::new("id", FieldType::Integer), Field::new("v", FieldType::Double)];
+            let mut lines = Dataset::new("lines", GeometryType::Polyline, fields);
+            for (i, g) in geometries.into_iter().enumerate() {
+                lines.push(g, vec![Value::Int(i as i64), Value::Float(i as f64 + 0.5)]);
+            }
+            HashMap::from([("zones".to_string(), zones), ("lines".to_string(), lines)])
+        };
+        // All a run gives but its statistics: each zone's count and length, the group table (a row
+        // for each zone and line), the messages and the losses.
+        let without_statistics = |r: ToolResult| {
+            let ToolResult { output, messages, losses, .. } = r;
+            let Output::Layers(outputs) = output else { panic!("expected a layer and a table") };
+            let [OutputLayer::Vector(out), OutputLayer::Table(groups)] = &outputs[..] else { panic!("expected a layer and a table") };
+            let zones: Vec<Vec<Value>> = (0..out.features.len())
+                .map(|row| ["z", "line_count", "length_km"].map(|f| out.value(row, out.field_index(f).unwrap()).to_value()).to_vec())
+                .collect();
+            let messages: Vec<String> = messages.into_iter().filter(|m| !m.contains("weighted is false")).collect();
+            (format!("{zones:?}"), format!("{:?}", groups.features), messages, losses)
+        };
+        let params = |statistics: &[&str], weighted: bool| {
+            let statistics: Vec<_> = statistics.iter().map(|s| serde_json::json!({"field": "v", "statistic": s})).collect();
+            serde_json::json!({"polygons": "zones", "points": "lines", "groupField": "id", "weighted": weighted, "statistics": statistics})
+        };
+        let unshared = [params(&[], true), params(&["MEAN", "MAX"], true), params(&["SUM", "MEAN"], false)];
+
+        let lonlat = Map(layers(
+            &[[-1.0, -1.0, 1.0, 1.0], [1.0, -1.0, 3.0, 1.0], [0.5, -0.5, 1.5, 0.5], [-20.0, 79.0, 20.0, 90.0]],
+            vec![
+                line(&[&[(-0.6, -0.3), (-0.2, 0.1), (0.3, 0.2)]]),              // wholly inside a zone
+                line(&[&[(0.2, 0.1), (1.7, 0.3), (2.1, -0.4)]]),                // across zones, two of them overlapping
+                line(&[&[(1.0, -0.9), (1.0, 0.9)]]),                            // along the edge two zones share
+                line(&[&[(3.0, 0.0), (4.0, 0.0)]]),                             // from a zone's edge outwards
+                line(&[&[(10.0, 10.0), (11.0, 11.0)]]),                         // outside every zone
+                line(&[&[(0.2, 0.2), (0.2, 0.2)]]),                             // no length
+                line(&[&[(0.2, 0.2), (0.2, 0.2), (0.4, 0.2)]]),                 // a repeated vertex first
+                line(&[&[(-0.5, 0.5), (0.5, 0.5)], &[(2.0, 0.0), (5.0, 0.0)]]), // two parts, in two zones
+                line(&[&[(-0.5, 0.5)], &[(0.1, 0.1), (0.1, 0.4)]]),             // a part of one vertex
+                None,
+                line(&[&[(f64::NAN, 0.0), (0.5, 0.0)]]),
+                line(&[&[(0.0, 0.0), (1e-16, 0.0)]]), // shorter than the ellipsoid's measure tells apart
+                line(&[&[(0.3, 0.3), (0.3 + 1e-13, 0.3)]]), // shorter than the overlay tells apart
+                line(&[&[(179.0, 0.2), (-179.0, 0.2)]]), // over the antimeridian, not split there
+                line(&[&[(-180.0, 0.5), (180.0, 0.5)]]), // round the map, from a place to itself
+                line(&[&[(-10.0, 90.0), (10.0, 90.0)]]), // along a pole: a point on the ground
+                line(&[&[(-60.0, 80.0), (60.0, 86.0)]]),
+            ],
+        ));
+        let shared = params(&["SUM"], true);
+        let expected = without_statistics(crate::run("countPoints", &lonlat, &shared).unwrap());
+        assert_eq!(expected.3.len(), 2, "{:?}", expected.3); // lines approximated and left out
+        for p in &unshared {
+            assert_eq!(without_statistics(crate::run("countPoints", &lonlat, p).unwrap()), expected, "{p}");
+            let four = |p| without_statistics(count_points_on(&lonlat, p, Some(4)).unwrap());
+            assert_eq!(four(p), four(&shared), "4 threads: {p}");
+        }
+
+        let (x, y) = (500_000.0, 4_500_000.0);
+        let mut projected = layers(
+            &[[x, y, x + 1e4, y + 1e4], [x + 1e4, y, x + 2e4, y + 1e4]],
+            vec![
+                line(&[&[(x + 1e3, y + 1e3), (x + 5e3, y + 2e3), (x + 6e3, y + 4e3)]]),
+                line(&[&[(x + 5e3, y + 5e3), (x + 3e4, y + 6e3)]]),
+                line(&[&[(x + 1e4, y), (x + 1e4, y + 1e4)]]),
+                line(&[&[(x + 1e3, y + 1e3), (x + 1e3, y + 1e3)]]),
+                line(&[&[(x + 5e4, y), (x + 6e4, y)]]),
+                line(&[&[(x + 5e3, y + 5e3), (x + 5e3, y + 1e9)]]), // to a place with no longitude/latitude
+                None,
+            ],
+        );
+        for ds in projected.values_mut() {
+            ds.crs = Some(Crs::Epsg(32614));
+        }
+        let projected = ProjectedMap { layers: projected, selections: HashMap::new(), crs: Crs::Epsg(32614) };
+        let expected = without_statistics(crate::run("countPoints", &projected, &shared).unwrap());
+        for p in &unshared {
+            assert_eq!(without_statistics(crate::run("countPoints", &projected, p).unwrap()), expected, "{p}");
+        }
+    }
+
     /// Deterministic random masks and mixed inputs exercise an actual grid, overlapping masks,
     /// holes, multipart features, empty geometry, boundary contacts and projected coordinates.
     fn indexed_overlay_inputs() -> Map {
