@@ -160,6 +160,8 @@ pub struct Dialogs {
     /// Select By Attributes' count of the rows its clause matches: counted once per clause and
     /// set of rows, off the frame (#2946).
     pub matching: crate::matchcount::Count,
+    /// Calculate Field's expression as last read, kept while its text and layer are the same.
+    pub calculation: crate::calcread::Reading,
     /// Reset collapsed then closed dialogs when reopening
     pub reset_collapse: bool,
 }
@@ -1138,7 +1140,11 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 let selected = layer.map_or(&[][..], |l| &l.selection[..]);
                 let design = layer.map(|l| &l.design);
                 let field = Some(&app.dialogs.a).filter(|a| fields.contains(a));
-                let reads = data(app).filter(|_| !text.is_empty() && !crate::exprcomplete::offering(ui, id)).map(|d| {
+                let ds = data_of(&app.dialogs, &app.session).filter(|_| !text.is_empty() && !crate::exprcomplete::offering(ui, id));
+                let calculation = &mut app.dialogs.calculation;
+                let reads = ds.map(|d| {
+                    // Read once per change, not per frame: one with an area looks at every geometry.
+                    let calc = calculation.of(text, d)?;
                     // A selected row the layer no longer has gets nothing written: it takes no place.
                     let rows: Vec<usize> = if selected.is_empty() {
                         (0..PREVIEW_ROWS).collect()
@@ -1146,8 +1152,8 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                         selected.iter().copied().filter(|r| *r < d.features.len()).take(PREVIEW_ROWS).collect()
                     };
                     match field.and_then(|f| d.field_index(f)) {
-                        Some(fi) => rustgis_engine::cmd::edit::preview_calculation(text, d, fi, &rows, design).map(Some),
-                        None => rustgis_engine::cmd::edit::check_calculation(text, d).map(|()| None),
+                        Some(fi) => rustgis_engine::cmd::edit::preview_checked(calc, d, fi, &rows, design).map(Some),
+                        None => Ok(None),
                     }
                 });
                 match reads {
@@ -1243,6 +1249,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         app.dialogs.values = Default::default();
         // And so is a count still on its way (dropping it stops the worker).
         app.dialogs.matching = Default::default();
+        app.dialogs.calculation = Default::default();
         if which == "addDatabase" {
             app.dialogs.b.clear();
         }
@@ -5999,6 +6006,44 @@ mod tests {
         h.state_mut().session.map_mut().layer_mut(id).unwrap().dataset.fields[0].name = "m".into();
         h.run_steps(2);
         assert!(h.query_by_label_contains("no field named 'n'").is_some(), "a field renamed no longer reads");
+    }
+
+    /// The expression is read once for its text and layer, not once per frame: an area is looked
+    /// for in every geometry of the layer. The selection and the field don't read it again; the
+    /// rows, the coordinate system and the text do.
+    #[test]
+    fn calculate_field_reads_its_expression_once_per_change_not_per_frame() {
+        use egui_kittest::kittest::Queryable;
+        let (mut h, id) = area_ready();
+        assert_eq!(h.state().dialogs.calculation.reads, 1);
+        h.run_steps(10);
+        for x in [200.0, 300.0, 250.0] {
+            h.hover_at(egui::pos2(x, 300.0));
+            h.step();
+        }
+        assert_eq!(h.state().dialogs.calculation.reads, 1, "not read again by frames");
+        h.state_mut().session.map_mut().layer_mut(id).unwrap().selection = vec![3, 4];
+        h.run_steps(3);
+        assert!(h.query_by_label(&fresh_preview(h.state(), id, &[3, 4])).is_some(), "the rows selected");
+        h.state_mut().dialogs.a = "whole".into();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.calculation.reads, 1, "nor by another selection or field");
+        h.state_mut().dialogs.text = "area('ha')".into();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.calculation.reads, 2, "another expression");
+        let far = Some(utm_square(1e9, 100.0));
+        h.state_mut().session.map_mut().layer_mut(id).unwrap().dataset.features.set_geometry(0, far).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.calculation.reads, 3, "a geometry edit");
+        assert!(h.query_by_label_contains("area can't be measured").is_some());
+        // One that doesn't read is kept too, with or without a field to write.
+        h.state_mut().dialogs.a.clear();
+        h.run_steps(3);
+        assert!(h.query_by_label_contains("area can't be measured").is_some());
+        assert_eq!(h.state().dialogs.calculation.reads, 3, "its error kept between frames");
+        h.state_mut().session.map_mut().layer_mut(id).unwrap().dataset.held_in = rustgis_engine::data::raster::Crs::WebMercator;
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.calculation.reads, 4, "another coordinate system");
     }
 
     /// A refused row's value is followed by what refuses it, after what writing it loses.
