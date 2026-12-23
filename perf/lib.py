@@ -24,6 +24,11 @@ def args():
 def run(argv, timeout=600):
     """Runs argv; returns dict(user, sys, wall, rss_mb, code, timed_out, err)."""
     t = time.monotonic()
+    # GNU time gives this run's own peak, which getrusage over all children cannot.
+    peak = None
+    if os.path.exists("/usr/bin/time") and sys.platform != "darwin":
+        peak = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"peak-{os.getpid()}.txt")
+        argv = ["/usr/bin/time", "-f", "%M", "-o", peak] + list(argv)
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         out, err = p.communicate(timeout=timeout)
@@ -36,8 +41,14 @@ def run(argv, timeout=600):
     # Children's totals since the last call would mix runs, so read this child's own usage.
     ru = _usage(p)
     rss = ru.ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
+    own = False
+    if peak:
+        try:
+            rss, own = int(open(peak).read().split()[-1]) / 1024, True
+        except (OSError, ValueError, IndexError):
+            pass
     return dict(user=ru.ru_utime, sys=ru.ru_stime, wall=wall, rss_mb=rss, code=p.returncode,
-                timed_out=timed_out, err=err.decode("utf-8", "replace")[-2000:],
+                timed_out=timed_out, own_peak=own, err=err.decode("utf-8", "replace")[-2000:],
                 out=out.decode("utf-8", "replace"))
 
 
@@ -105,8 +116,9 @@ def ab(name, base, cand, make, reps=5, timeout=600, outputs=("out",), baseline=N
     same = "same" if digs["base"] == digs["cand"] and len(digs["base"]) == 1 and None not in next(iter(digs["base"])) else f"DIFFER {digs}"
     spread = lambda who: f"{min(x['user'] for x in res[who]) - net[who]:.2f}..{max(x['user'] for x in res[who]) - net[who]:.2f}"
     ratio = bu / cu if cu > 0.005 else float("inf")
+    peaks = lambda who: f"{max(x['rss_mb'] for x in res[who]):.0f}" if all(x.get("own_peak") for x in res[who]) else "n/a"
     print(f"| {name} | {bu:.2f} ({spread('base')}) | {cu:.2f} ({spread('cand')}) | {ratio:.1f}x | "
-          f"{med('base','wall'):.2f} | {med('cand','wall'):.2f} | {same} | {'; '.join(fail)[:200]} |", flush=True)
+          f"{med('base','wall'):.2f} | {med('cand','wall'):.2f} | {peaks('base')} | {peaks('cand')} | {same} | {'; '.join(fail)[:200]} |", flush=True)
     return dict(name=name, base=bu, cand=cu, ratio=ratio, same=same, fail=fail)
 
 
@@ -114,5 +126,5 @@ def header(title, note=""):
     print(f"\n### {title}\n")
     if note:
         print(note + "\n")
-    print("| scenario | base user CPU s, median (min..max) | candidate | ratio | base wall s | cand wall s | output | failures |")
-    print("|---|---|---|---|---|---|---|---|", flush=True)
+    print("| scenario | base user CPU s, median (min..max) | candidate | ratio | base wall s | cand wall s | base peak MiB | cand peak MiB | output | failures |")
+    print("|---|---|---|---|---|---|---|---|---|---|", flush=True)
