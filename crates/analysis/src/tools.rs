@@ -10391,6 +10391,10 @@ fn merc_area_perimeter(mp: &MultiPolygon<f64>) -> (f64, f64) {
 /// in its unit, as the layer holds them; areas and lengths are still measured on the ground, each
 /// feature given in longitude/latitude for it (#2032 C2e-5). A feature with a place that can't be
 /// given there, or is given beyond the poles, gets no measures, and is counted in a notice.
+///
+/// A feature with nothing to measure gets no measures either, where 0 would read as one, and the
+/// notice counts it too: a feature with no geometry or an empty one, in a polygon or line layer
+/// one of another kind, and in a point layer one with no label point.
 fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     use geo::{Geodesic, Length};
     let ds = input(inp, p, "input")?;
@@ -10415,6 +10419,16 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
         }
         g
     }
+    let unmeasurable = std::sync::atomic::AtomicUsize::new(0);
+    fn measurable<'a>(g: Option<&'a Geometry>, kind: GeometryType, unmeasurable: &std::sync::atomic::AtomicUsize) -> Option<&'a Geometry> {
+        // Nothing to measure, and counted: no geometry, an empty one, or one of another kind than
+        // the `kind` a polygon or line layer measures.
+        let g = g.filter(|g| g.kind() == kind && g.coord_count() > 0);
+        if g.is_none() {
+            unmeasurable.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        g
+    }
     match ds.geometry_type {
         GeometryType::Polygon => {
             let [fa, fp] = out.ensure_fields([("area_km2", FieldType::Double), ("perimeter_km", FieldType::Double)]);
@@ -10427,7 +10441,9 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
                 |_, row| {
                     // Validate every winding, including ones without a full-turn edge, in the
                     // cancellable worker pass. An unavailable area needs no further measurement.
-                    let Some(g) = ds.features.geometry(row) else { return Ok::<_, String>((Some((0.0, 0.0)), 0)) };
+                    let Some(g) = measurable(ds.features.geometry(row), GeometryType::Polygon, &unmeasurable) else {
+                        return Ok::<_, String>((None, 0));
+                    };
                     let Some(g) = counted(&to, g, &unplaced) else { return Ok((None, 0)) };
                     let rings = g.ambiguous_area_rings();
                     let measures = if rings == 0 { ground_area_perimeter_sided(&g, ds.polygon_on_left) } else { (f64::NAN, 0.0) };
@@ -10444,7 +10460,8 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
                     rustgis_data::AMBIGUOUS_WHY
                 ));
             }
-            // (A feature that can't be given in longitude/latitude has no measures: empty.)
+            // (A feature with nothing to measure, or that can't be given in longitude/latitude, has
+            // no measures: empty.)
             for (row, (measures, _)) in measured.into_iter().enumerate() {
                 out.features.set_value(row, fa, measures.map_or(Value::Null, |(a, _)| Value::Float(a / 1e6)));
                 out.features.set_value(row, fp, measures.map_or(Value::Null, |(_, per)| Value::Float(per / 1e3)));
@@ -10458,9 +10475,12 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
                 PARALLEL_FEATURES,
                 || (),
                 |_, row| {
-                    let Some(g) = ds.features.geometry(row) else { return Ok::<_, String>(Some(0.0)) };
+                    let Some(g) = measurable(ds.features.geometry(row), GeometryType::Polyline, &unmeasurable) else {
+                        return Ok::<_, String>(None);
+                    };
                     Ok(counted(&to, g, &unplaced).map(|g| match &*g {
                         Geometry::Line(parts) => parts.iter().map(|p| Geodesic.length(&lonlat_line(p))).sum::<f64>(),
+                        // (Only a line comes this far.)
                         _ => 0.0,
                     }))
                 },
@@ -10472,7 +10492,12 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
         _ => {
             let [fx, fy] = out.ensure_fields([("point_x", FieldType::Double), ("point_y", FieldType::Double)]);
             for row in 0..out.features.len() {
+                // (A geometry that gives no label point, an empty one for one: empty, as it was, and
+                // counted.)
                 let c = out.features.geometry(row).and_then(|g| g.label_point());
+                if c.is_none() {
+                    unmeasurable.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 out.features.set_value(row, fx, c.map(|c| Value::Float(c.x)).unwrap_or(Value::Null));
                 out.features.set_value(row, fy, c.map(|c| Value::Float(c.y)).unwrap_or(Value::Null));
             }
@@ -10480,13 +10505,32 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
     }
     let messages = vec![format!("Calculated geometry attributes for {}", ds.name)];
     let mut losses: Vec<rustgis_data::loss::LossMessage> = Vec::new();
+    // One notice for both ways a feature goes without its measures (one per kind of loss).
+    let mut unmeasured = Vec::new();
+    let unmeasurable = unmeasurable.into_inner();
+    if unmeasurable > 0 {
+        let why = match ds.geometry_type {
+            // (As the run was given them: a feature its caller couldn't give in longitude/latitude
+            // comes without its geometry.)
+            GeometryType::Polygon => "no polygon to measure (no geometry, an empty polygon, or a point or line)",
+            GeometryType::Polyline => "no line to measure (no geometry, an empty line, or a point or polygon)",
+            _ => "no point (no geometry, or one with no label point)",
+        };
+        unmeasured.push(format!("{unmeasurable} feature(s) of {} gave {why}, and weren't measured", ds.name));
+    }
     let unplaced = unplaced.into_inner();
     if unplaced > 0 {
-        losses.push(rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedCalculationResult, text: format!(
-            "Calculate Geometry Attributes: {unplaced} feature(s) of {} have a place with no longitude/latitude (beyond the poles, or not convertible from {}), and weren't measured",
+        unmeasured.push(format!(
+            "{unplaced} feature(s) of {} have a place with no longitude/latitude (beyond the poles, or not convertible from {}), and weren't measured",
             ds.name,
             to.source().label()
-        ) });
+        ));
+    }
+    if !unmeasured.is_empty() {
+        losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedCalculationResult,
+            text: format!("Calculate Geometry Attributes: {}", unmeasured.join("; ")),
+        });
     }
     Ok(ToolResult { findings: None, losses, output: Output::Update { layer: ds.name.clone(), dataset: out }, messages })
 }
