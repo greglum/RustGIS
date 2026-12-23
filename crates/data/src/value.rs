@@ -651,7 +651,7 @@ fn cmp_folded(a: &str, b: &str) -> std::cmp::Ordering {
     let (x, y) = (a.as_bytes(), b.as_bytes());
     let same = x.iter().zip(y).take_while(|(p, q)| p.is_ascii() && p.eq_ignore_ascii_case(q)).count();
     let (p, q) = (x.get(same), y.get(same));
-    if p.is_none_or(u8::is_ascii) && q.is_none_or(u8::is_ascii) {
+    if p.is_none_or(u8::is_ascii) || q.is_none_or(u8::is_ascii) {
         // A text that ends here is the start of the other, and comes first.
         return p.map(u8::to_ascii_lowercase).cmp(&q.map(u8::to_ascii_lowercase));
     }
