@@ -2437,6 +2437,9 @@ fn dissolved(g: &Geometry) -> std::borrow::Cow<'_, Geometry> {
 /// overlap with it, a line's stretches in it, the points in it or on its edge; outside, the rest.
 /// `None` when nothing is left, or only a shared edge or corner.
 ///
+/// A union of several polygons isn't enough for points, as its rounding can move an edge off a point on
+/// it: test them against each mask too ([`mask_holds`]).
+///
 /// The mask's polygons are in the run's plane ([`crate::convert::plane`]), oriented as [`union_all`]
 /// leaves them. The feature's may wind either way (the reference corpus has a clockwise parcel),
 /// but must not overlap each other: pass a feature of several polygons through [`dissolved`] first,
@@ -2452,33 +2455,47 @@ fn part(g: &Geometry, mask: &MultiPolygon<f64>, inside: bool) -> Option<Geometry
             from_line(&mask.clip(&geo::MultiLineString::new(runs.collect()), !inside))
         }
         Geometry::Point(_) | Geometry::MultiPoint(_) => {
-            let pts: &[Coord] = match g {
-                Geometry::Point(c) => std::slice::from_ref(c),
-                Geometry::MultiPoint(v) => v,
-                _ => &[],
-            };
             // The poles the mask reaches, found at the first point at one.
             let mut reached = None;
-            let kept: Vec<Coord> = pts
-                .iter()
-                .copied()
-                .filter(|c| {
-                    let m = crate::convert::to_plane(*c);
-                    // A point at a pole touches a mask that reaches the pole, whatever its
-                    // longitude.
-                    let at = reaches_poles(c.y, c.y);
-                    let touches = mask.intersects(&geo::Point::new(m.x, m.y))
-                        || ((at.0 || at.1) && meet_at_a_pole(at, *reached.get_or_insert_with(|| plane_poles(mask))));
-                    touches == inside
-                })
-                .collect();
-            match kept.len() {
-                0 => None,
-                1 => kept.first().map(|c| Geometry::Point(*c)),
-                _ => Some(Geometry::MultiPoint(kept)),
-            }
+            points_where(g, |c| holds_point(mask, c, &mut reached) == inside)
         }
     }
+}
+
+/// The points of a point feature that pass `keep`, as a point feature; `None` when none does.
+fn points_where(g: &Geometry, mut keep: impl FnMut(Coord) -> bool) -> Option<Geometry> {
+    let pts: &[Coord] = match g {
+        Geometry::Point(c) => std::slice::from_ref(c),
+        Geometry::MultiPoint(v) => v,
+        _ => &[],
+    };
+    let kept: Vec<Coord> = pts.iter().copied().filter(|c| keep(*c)).collect();
+    match kept.len() {
+        0 => None,
+        1 => kept.first().map(|c| Geometry::Point(*c)),
+        _ => Some(Geometry::MultiPoint(kept)),
+    }
+}
+
+/// Whether a point is in `mask` (in the run's plane) or on its edge. A point at a pole touches a mask
+/// that reaches the pole, whatever its longitude; `reached` keeps the poles the mask reaches, once
+/// a point at one has asked.
+fn holds_point(mask: &MultiPolygon<f64>, c: Coord, reached: &mut Option<(bool, bool)>) -> bool {
+    let m = crate::convert::to_plane(c);
+    let at = reaches_poles(c.y, c.y);
+    mask.intersects(&geo::Point::new(m.x, m.y)) || ((at.0 || at.1) && meet_at_a_pole(at, *reached.get_or_insert_with(|| plane_poles(mask))))
+}
+
+/// [`holds_point`] of a mask as the overlay takes it, or, for a union [`unioned`] made, of the polygons
+/// it was made of too (`own`): its rounding can move an edge off a point on it.
+fn mask_holds(mask: &MultiPolygon<f64>, own: Option<&MultiPolygon<f64>>, c: Coord) -> bool {
+    holds_point(mask, c, &mut None) || own.is_some_and(|m| holds_point(m, c, &mut None))
+}
+
+/// A mask's union, for the overlay, and the polygons it is made of, for [`mask_holds`]: none of them when
+/// the input isn't a layer of `points`, as nothing else needs them.
+fn unioned(m: MultiPolygon<f64>, points: bool) -> (MultiPolygon<f64>, Option<MultiPolygon<f64>>) {
+    (union_all(m.0.iter()), Some(if points { m } else { MultiPolygon::new(Vec::new()) }))
 }
 
 /// A multipolygon in the run's plane as a [`Geometry`] of the same coordinates, not taken back
@@ -3265,10 +3282,10 @@ fn clip(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     clip_on(inp, p, None, None)
 }
 
-/// A clip mask feature as [`clip_on`] makes it: its polygons unioned, with its extent, or why it
-/// is left out.
+/// A clip mask feature as [`clip_on`] makes it: its polygons unioned, with its extent and what
+/// [`unioned`] keeps beside a union, or why it is left out.
 enum ClipMask {
-    Mask(MultiPolygon<f64>, Extent),
+    Mask(MultiPolygon<f64>, Extent, Option<MultiPolygon<f64>>),
     NoPolygon,
     NoArea,
 }
@@ -3363,7 +3380,7 @@ fn overlay_scratch(
     let mut sizes = Vec::with_capacity(zones.len());
     for zone in zones {
         crate::control::check()?;
-        sizes.push(kept_union_bytes(&[], &zone.poly));
+        sizes.push(zone_bytes(zone));
         crate::control::advance(1);
     }
     let candidates = near.0.references.max(zones.len()).saturating_mul(std::mem::size_of::<usize>());
@@ -3537,7 +3554,8 @@ impl<'a> ClipOutputBudget<'a> {
 /// largest size of the masks one feature meets, together (found for each batch first, standing
 /// for their union); as many threads run as fit, at that much work each, in half the scratch
 /// budget, and their recent unions of several masks share `cache_bytes` (by default the other
-/// half of [`crate::parallel::scratch_budget`], less the masks' edge indexes made so far). The masks'
+/// half of [`crate::parallel::scratch_budget`], less the masks' edge indexes made so far and, for a
+/// layer of points, the polygons of the masks that were unioned ([`unioned`])). The masks'
 /// edge indexes ([`MaskEdges`]) are shared by the threads and kept for the run: grid references to
 /// the masks' edges, made when a polygon or line feature first needs a mask's (holding each of its edges'
 /// boxes meanwhile, twice its coordinates, on one thread).
@@ -3565,6 +3583,7 @@ fn clip_on_with_budget(
     let mask_rows = each_once(rows(inp, p, "clip", clip_ds));
     let largest = |ds: &Dataset, rows: &[usize]| rows.iter().filter_map(|&r| ds.features.geometry(r)).map(coord_bytes).max().unwrap_or(0);
     let largest_mask = largest(clip_ds, &mask_rows);
+    let points = ds.geometry_type == GeometryType::Point;
     // Each mask is checked, and unioned unless it is valid: Cancel is looked at, and progress counted,
     // before each. A thread holds a mask's polygons and their union, or what checking one takes.
     crate::control::begin(mask_rows.len());
@@ -3580,17 +3599,20 @@ fn clip_on_with_budget(
             // A valid mask keeps its edges. Any other is unioned, even one polygon: collapsed rings have no
             // filled area. Keep the original bounds too: rounding an edge must not hide a line the boolean
             // overlay clips to it.
-            let mask = if keeps_its_edges(&m) { m.orient(Direction::Default) } else { union_all(m.0.iter()) };
+            let (mask, own) = if keeps_its_edges(&m) { (m.orient(Direction::Default), None) } else { unioned(m, points) };
             let ext = ext.union(&merc_extent(&mask));
-            Ok(if mask.0.is_empty() { ClipMask::NoArea } else { ClipMask::Mask(mask, ext) })
+            Ok(if mask.0.is_empty() { ClipMask::NoArea } else { ClipMask::Mask(mask, ext, own) })
         },
     )?;
-    let mut masks = Vec::new();
+    let (mut masks, mut owns) = (Vec::new(), Vec::new());
     // Mask features that clip nothing, left out and counted: no polygon, or one with no area.
     let mut left = LeftOut::default();
     for m in made {
         match m {
-            ClipMask::Mask(mask, ext) => masks.push((mask, ext)),
+            ClipMask::Mask(mask, ext, own) => {
+                masks.push((mask, ext));
+                owns.push(own);
+            }
             ClipMask::NoPolygon => left.no_polygon += 1,
             ClipMask::NoArea => left.no_area += 1,
         }
@@ -3625,6 +3647,8 @@ fn clip_on_with_budget(
         }
         (near, ext)
     };
+    let own_of = |i: usize| owns.get(i).and_then(Option::as_ref);
+    let own_bytes = owns.iter().flatten().map(|m| kept_union_bytes(&[], m)).fold(0usize, usize::saturating_add);
     // Each mask's edges, made when a polygon or line feature first needs them (on any thread).
     let edges: Vec<std::sync::OnceLock<MaskEdges>> = masks.iter().map(|_| std::sync::OnceLock::new()).collect();
     // The union of the masks a feature meets, when they are several, can be far larger than any
@@ -3694,8 +3718,9 @@ fn clip_on_with_budget(
             // unions, so alternating neighbourhoods can reuse work too, the least recently used going
             // first; the threads' unions together stay within their share of the scratch memory.
             // The masks' edge indexes made so far come out of the unions' share, at what each holds
-            // ([`MaskEdges::bytes`]): they are shared by the threads and kept for the run.
-            let index_bytes = edges.iter().filter_map(std::sync::OnceLock::get).fold(0usize, |a, e| a.saturating_add(e.bytes));
+            // ([`MaskEdges::bytes`]), as do the unioned masks' own polygons: they are shared by the
+            // threads and kept for the run.
+            let index_bytes = edges.iter().filter_map(std::sync::OnceLock::get).fold(own_bytes, |a, e| a.saturating_add(e.bytes));
             let cache_cap =
                 cache_bytes.unwrap_or_else(|| (crate::parallel::scratch_budget() / 2).saturating_sub(index_bytes)) / clip_threads.max(1);
             let clipped = crate::parallel::try_map_on(
@@ -3794,6 +3819,23 @@ fn clip_on_with_budget(
                             return Ok(None);
                         }
                         crossing = Cow::Owned(edge);
+                    }
+                    if is_points(g) && (crossing.len() > 1 || crossing.iter().any(|&i| own_of(i).is_some())) {
+                        // Each point by the masks near it first, not only their union ([`part`]).
+                        let held = |c: Coord| {
+                            let near = near_of(&Geometry::Point(c)).0;
+                            near.iter().any(|&i| masks.get(i).is_some_and(|(m, _)| mask_holds(m, own_of(i), c)))
+                        };
+                        // The union counts too, for the points no mask holds: it closes the gap a rounding
+                        // error leaves between two neighbours, one with a vertex more on their border.
+                        let joint = if crossing.len() > 1 && points_where(g, |c| !held(c)).is_some() {
+                            Some(cache.union_of(&crossing, &masks))
+                        } else {
+                            cache.big = None;
+                            None
+                        };
+                        let held = |c: Coord| held(c) || joint.as_ref().is_some_and(|m| holds_point(m, c, &mut None));
+                        return Ok(points_where(g, held).map(|g| (g, false, false)));
                     }
                     Ok(if let [i] = crossing.as_ref() {
                         cache.big = None;
@@ -3931,11 +3973,18 @@ fn outside_each(
 }
 
 /// An overlay polygon: its row in the overlay layer, its extent and its polygons in the analysis
-/// plane, oriented for the overlay, its parts unioned when it has several that aren't valid as they are.
+/// plane, oriented for the overlay, its parts unioned when it has several that aren't valid as they
+/// are; and then what [`unioned`] keeps beside the union (`own`).
 struct Zone {
     row: usize,
     ext: Extent,
     poly: MultiPolygon<f64>,
+    own: Option<MultiPolygon<f64>>,
+}
+
+/// The memory a zone's polygons hold ([`kept_union_bytes`]), those beside a union of them too.
+fn zone_bytes(z: &Zone) -> usize {
+    kept_union_bytes(&[], &z.poly).saturating_add(z.own.as_ref().map_or(0, |m| kept_union_bytes(&[], m)))
 }
 
 /// Polygons as a mask for the overlay: they may overlap, which the overlay can't take as they are, so
@@ -3945,9 +3994,9 @@ fn mask_of(poly: MultiPolygon<f64>) -> MultiPolygon<f64> {
 }
 
 /// One feature's polygons as a zone: as [`mask_of`] gives them, but for several that are valid together,
-/// which keep their edges too ([`keeps_its_edges`]).
-fn zone_of(poly: MultiPolygon<f64>) -> MultiPolygon<f64> {
-    if poly.0.len() > 1 && keeps_its_edges(&poly) { poly.orient(Direction::Default) } else { mask_of(poly) }
+/// which keep their edges too ([`keeps_its_edges`]); and what [`unioned`] keeps beside a union.
+fn zone_of(poly: MultiPolygon<f64>, points: bool) -> (MultiPolygon<f64>, Option<MultiPolygon<f64>>) {
+    if poly.0.len() > 1 && !keeps_its_edges(&poly) { unioned(poly, points) } else { (poly.orient(Direction::Default), None) }
 }
 
 /// Whether the overlay can take a mask's polygons as they are: valid, and few enough to look at
@@ -4008,6 +4057,7 @@ fn overlay_zones_on<'a>(
         return Err(format!("'{}' is not a polygon layer", ov.name));
     }
     let zone_rows = each_once(rows(inp, p, k, ov));
+    let points = input(inp, p, "input")?.geometry_type == GeometryType::Point;
     let threads = geometry_threads(zone_rows.len(), threads, || {
         let largest = largest_geometry_bytes(ov, &zone_rows)?;
         Ok(largest.saturating_mul(2).saturating_add(edges_check_bytes(largest)))
@@ -4020,11 +4070,11 @@ fn overlay_zones_on<'a>(
             let Some((g, poly)) = ov.features.geometry(row).and_then(|g| Some((g, polygon_of(g)?))) else {
                 return Ok::<_, String>(ZoneMade::NoPolygon);
             };
-            let poly = zone_of(poly);
+            let (poly, own) = zone_of(poly, points);
             if poly.0.is_empty() && use_ != ZoneUse::AsIs {
                 return Ok(ZoneMade::NoArea);
             }
-            Ok(ZoneMade::Zone(Zone { row, ext: g.extent(), poly }))
+            Ok(ZoneMade::Zone(Zone { row, ext: g.extent(), poly, own }))
         },
     )?;
     let mut zones = Vec::with_capacity(made.len());
@@ -4141,7 +4191,9 @@ fn cut(
     // when it may meet one.
     let whole = if meets.is_empty() { std::borrow::Cow::Borrowed(g) } else { dissolved(g) };
     let in_zone = |z: &Zone| {
-        if inside {
+        if z.own.is_some() && is_points(g) {
+            points_where(g, |c| mask_holds(&z.poly, z.own.as_ref(), c)).map(|p| (p, false))
+        } else if inside {
             cut_part(&whole, &with_zones(g, &[z], written), &z.poly, true)
         } else {
             part(&whole, &z.poly, true).map(|p| (p, false))
@@ -4152,17 +4204,59 @@ fn cut(
         return (parts, None);
     }
     let hit: Vec<&Zone> = parts.iter().filter_map(|(zi, _)| zones.get(*zi)).collect();
-    let rest = rest_outside(g, &whole, &hit, &with_zones(g, &hit, written));
+    let rest = if is_points(g) && !hit.is_empty() {
+        // Those no part has, not those outside the zones' union, which can take in one that is in none
+        // of them. Each point is then in a part or in this, and never in both.
+        let bits = |c: Coord| (c.x.to_bits(), c.y.to_bits());
+        let mut held = std::collections::HashSet::new();
+        for (_, (p, _)) in &parts {
+            p.for_each_coord(|c| _ = held.insert(bits(c)));
+        }
+        points_where(g, |c| !held.contains(&bits(c))).map(|p| (p, false))
+    } else {
+        rest_outside(g, &whole, &hit, &with_zones(g, &hit, written))
+    };
     (parts, rest)
+}
+
+/// Whether a point is in one of the zones near it ([`mask_holds`]), found by their `index`.
+fn in_a_zone(c: Coord, zones: &[Zone], index: (&ExtentIndex, &AtPoles)) -> bool {
+    let point = Geometry::Point(c);
+    let near = meeting(&point, &point.extent(), zones, index);
+    near.into_iter().filter_map(|zi| zones.get(zi)).any(|z| mask_holds(&z.poly, z.own.as_ref(), c))
+}
+
+/// A point feature's points outside every zone, for [`outside`]; the feature as it is when that is all
+/// of them. Each is tested against the zones near it, not only their union ([`part`]). For a multipoint
+/// the union of those of `near`, the zones near the feature, that hold some of its points counts too.
+fn points_outside(g: &Geometry, near: &[&Zone], zones: &[Zone], index: (&ExtentIndex, &AtPoles)) -> Option<(Geometry, bool)> {
+    // Made at the first point in no zone; with no other point, no zone holds any.
+    let mut joint = None;
+    let make = || {
+        let several = matches!(g, Geometry::MultiPoint(_)) && near.len() > 1;
+        let hit: Vec<&Zone> = near.iter().copied().filter(|z| several && part(g, &z.poly, true).is_some()).collect();
+        if hit.len() > 1 { union_all(hit.iter().flat_map(|z| z.poly.0.iter())) } else { MultiPolygon::new(Vec::new()) }
+    };
+    let rest = points_where(g, |c| !in_a_zone(c, zones, index) && !holds_point(joint.get_or_insert_with(make), c, &mut None));
+    let left = rest.as_ref().map_or(0, Geometry::coord_count);
+    if left == g.coord_count() { Some((g.clone(), false)) } else { rest.map(|g| (g, false)) }
+}
+
+/// The extent to look for the zones of points in: theirs, widened by far more than the rounding of the
+/// run's plane, where a point a float step off a zone's edge can lie on it. The zone's own test decides.
+fn points_reach(ext: &Extent) -> Extent {
+    let far = [ext.min_x, ext.min_y, ext.max_x, ext.max_y].into_iter().fold(1.0, |a: f64, v| a.max(v.abs()));
+    ext.padded(0.0, far * 1e-12)
 }
 
 /// The zones that may meet a feature (`ext` its extent), in zone order: those whose extent meets
 /// its, and, for points, those reaching a pole a point is at, where they meet at any longitude
 /// (#1033; a line or polygon meeting a zone only at a pole has no part in it).
 fn meeting(g: &Geometry, ext: &Extent, zones: &[Zone], (index, at_poles): (&ExtentIndex, &AtPoles)) -> Vec<usize> {
+    let reach = if is_points(g) { points_reach(ext) } else { *ext };
     let mut found: Vec<usize> =
-        index.candidates(ext).into_iter().filter(|zi| zones.get(*zi).is_some_and(|z| ext.intersects(&z.ext))).collect();
-    if matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
+        index.candidates(&reach).into_iter().filter(|zi| zones.get(*zi).is_some_and(|z| reach.intersects(&z.ext))).collect();
+    if is_points(g) {
         at_poles.add_to(poles(ext), &mut found);
     }
     found
@@ -4223,17 +4317,18 @@ fn outside(g: &Geometry, zones: &[Zone], index: (&ExtentIndex, &AtPoles), writte
     if near.is_empty() {
         return Some((g.clone(), false));
     }
+    if is_points(g) {
+        return points_outside(g, &near, zones, index);
+    }
     // The feature as the cut takes it: overlapping parts unioned, for the tests and the cut alike.
     let whole = dissolved(g);
     let geo_g = to_geo(&whole);
-    // The zones that cut it: a polygon is cut by those it overlaps, a line or point by those it
-    // meets (an edge counts as inside, and a point at a pole meets a zone reaching it). Each is
-    // tested on its own, before any union.
+    // The zones that cut it: a polygon is cut by those it overlaps, a line by those it meets (an edge
+    // counts as inside). Each is tested on its own, before any union.
     let hit = if let geo::Geometry::MultiPolygon(polygons) = &geo_g {
         polygon_zone_hits(near, &geo_g, polygons)
     } else {
-        let points = matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_));
-        near.into_iter().filter(|z| (points && meet_at_a_pole(poles(&ext), poles(&z.ext))) || z.poly.intersects(&geo_g)).collect()
+        near.into_iter().filter(|z| z.poly.intersects(&geo_g)).collect()
     };
     rest_outside(g, &whole, &hit, &zones_first(g, &hit, written))
 }
@@ -4864,7 +4959,7 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
             .unwrap_or(0)
     };
     let (largest_polygon, largest_line) = (largest_of(true), largest_of(false));
-    let area_bytes = |polys: &[&Zone]| polys.iter().map(|z| kept_union_bytes(&[], &z.poly)).fold(0usize, usize::saturating_add);
+    let area_bytes = |polys: &[&Zone]| polys.iter().map(|z| zone_bytes(z)).fold(0usize, usize::saturating_add);
     let largest_area = areas.iter().map(|(_, polys, ..)| area_bytes(polys)).max().unwrap_or(0);
     // Only an area of several polygons has its mask made (a union); one polygon's is borrowed.
     let largest_union = areas.iter().filter(|(_, polys, ..)| polys.len() > 1).map(|(_, polys, ..)| area_bytes(polys)).max().unwrap_or(0);
@@ -4936,6 +5031,18 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
                 |_, _, &(ai, li)| {
                     let own = located.get(li).and_then(|(r, _)| ds.features.geometry(*r));
                     let (Some(mask), Some(Some(g)), Some(own)) = (masks.get(ai), whole.get(li), own) else { return Ok::<_, String>(None) };
+                    if is_points(own)
+                        && let Some((_, polys, ..)) = batch.get(ai)
+                        && (polys.len() > 1 || polys.iter().any(|z| z.own.is_some()))
+                    {
+                        // Points by the area's polygons near them too, not only their union ([`part`]).
+                        let near = |c: Coord| {
+                            let reach = points_reach(&Geometry::Point(c).extent());
+                            polys.iter().any(|z| reach.intersects(&z.ext) && mask_holds(&z.poly, z.own.as_ref(), c))
+                        };
+                        let mut reached = None;
+                        return Ok(points_where(own, |c| holds_point(mask, c, &mut reached) || near(c)).map(|p| (p, false)));
+                    }
                     Ok(cut_part(g, own, mask, true))
                 },
             )?;
@@ -9112,7 +9219,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
             continue;
         }
         let Some(mp) = to_multipolygon(g) else { continue };
-        let mask = if kind == SummaryKind::Points { mp } else { zone_of(mp) };
+        let mask = if kind == SummaryKind::Points { mp } else { zone_of(mp, false).0 };
         let ext = merc_extent(&mask);
         zones.push(SummarizeZone { row, mask, ext, at_poles: poles(&g.extent()) });
     }
@@ -21642,6 +21749,158 @@ mod tests {
         assert_eq!(rows, [(1.0, a.clone()), (2.0, a.clone()), (2.0, a), (3.0, Value::Null)]);
     }
 
+    /// Clip, Erase, Identity and Split test a point against each polygon, not only their union, whose
+    /// rounding moves a corner two of them share off a point there.
+    #[test]
+    fn a_point_on_a_corner_two_polygons_share_is_inside_them() {
+        let mut two = Dataset::new("two", GeometryType::Polygon, vec![Field::new("k", FieldType::Text), Field::new("z", FieldType::Text)]);
+        for (k, x0, x1) in [("west", -113.3, -113.2), ("east", -113.2, -113.1)] {
+            let ring = [(x0, 45.3), (x1, 45.3), (x1, 45.4), (x0, 45.4), (x0, 45.3)];
+            let square = Geometry::Polygon(vec![vec![ring.map(|(x, y)| Coord::new(x, y)).to_vec()]]);
+            two.push(Some(square), vec![Value::Text(k.into()), Value::Text("both".into())]);
+        }
+        // On the shared corner, inside the west square, on a corner of its own, and outside both.
+        let [shared, inside, own, outside] =
+            [(-113.2, 45.3), (-113.25, 45.35), (-113.3, 45.3), (-113.0, 45.35)].map(|(x, y)| Coord::new(x, y));
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![]);
+        for c in [shared, inside, own, outside] {
+            pts.push(Some(Geometry::Point(c)), vec![]);
+        }
+        let mut multi = Dataset::new("multi", GeometryType::Point, vec![]);
+        multi.push(Some(Geometry::MultiPoint(vec![shared, outside])), vec![]);
+        let m = Map(HashMap::from([("two".to_string(), two), ("pts".to_string(), pts), ("multi".to_string(), multi)]));
+        let run = |tool: &str, input: &str, with: &str| {
+            let out = layer(crate::run(tool, &m, &serde_json::json!({"input": input, with: "two"})).unwrap());
+            let k = |f: &Feature| f.attrs.first().cloned().unwrap_or(Value::Null);
+            out.features.iter().map(|f| (f.geometry.clone().unwrap(), k(f))).collect::<Vec<_>>()
+        };
+        let at = |c: Coord, k: &str| (Geometry::Point(c), if k.is_empty() { Value::Null } else { Value::Text(k.into()) });
+        let mut wrong = Vec::new();
+        for (tool, input, with, want) in [
+            ("clip", "pts", "clip", vec![at(shared, ""), at(inside, ""), at(own, "")]),
+            ("erase", "pts", "erase", vec![at(outside, "")]),
+            (
+                "identity",
+                "pts",
+                "overlay",
+                vec![at(shared, "west"), at(shared, "east"), at(inside, "west"), at(own, "west"), at(outside, "")],
+            ),
+            ("clip", "multi", "clip", vec![at(shared, "")]),
+            ("erase", "multi", "erase", vec![at(outside, "")]),
+            ("identity", "multi", "overlay", vec![at(shared, "west"), at(shared, "east"), at(outside, "")]),
+        ] {
+            let got = run(tool, input, with);
+            if got != want {
+                wrong.push(format!("{tool} of {input}: {got:?}, not {want:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // One layer of both squares.
+        let split = layers_of(crate::run("split", &m, &serde_json::json!({"input": "pts", "split": "two", "field": "z"})).unwrap());
+        let kept: Vec<_> = split.iter().flat_map(|d| d.features.iter().map(|f| f.geometry.clone().unwrap())).collect();
+        assert_eq!(kept, [shared, inside, own].map(Geometry::Point), "split");
+    }
+
+    /// Every corner of an uneven 8 x 8 grid of cells is in a cell, as points and as one multipoint:
+    /// Clip keeps them all, Erase none, and Identity has none outside. So is every vertex tried of a
+    /// border of two neighbours over [`KEEP_WHOLE_COORDS`], each of which is unioned on its own first.
+    #[test]
+    fn every_corner_of_a_grid_of_polygons_is_inside_it() {
+        let at = |i: i32, j: i32| {
+            Coord::new(
+                -113.0 + f64::from(i) * 0.3 + f64::from((i * 37 + j * 53) % 17) * 0.007,
+                45.0 + f64::from(j) * 0.3 + f64::from((i * 29 + j * 41) % 19) * 0.006,
+            )
+        };
+        let mut cells = Dataset::new("cells", GeometryType::Polygon, vec![Field::new("k", FieldType::Integer)]);
+        for (i, j) in (0..8).flat_map(|i| (0..8).map(move |j| (i, j))) {
+            let ring = vec![at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1), at(i, j)];
+            cells.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Int(i64::from(i * 8 + j))]);
+        }
+        let corners: Vec<Coord> = (0..9).flat_map(|i| (0..9).map(move |j| at(i, j))).collect();
+        let side = |x: f64| (0..5_100).map(move |n: i32| Coord::new(x + f64::from(n * 37 % 101) * 1e-6, 45.0 + f64::from(n) * 2e-4));
+        let border: Vec<Coord> = side(-113.0).collect();
+        let mut big = Dataset::new("cells", GeometryType::Polygon, cells.fields.clone());
+        for (k, x) in [(0, -114.0), (1, -112.0)] {
+            let ring = border.iter().copied().chain(side(x).rev()).chain(border.first().copied()).collect();
+            // With an island, as Erase, Identity and Split take a feature of one polygon as it is.
+            let Geometry::Polygon(island) = sq(x, 47.0, 0.1) else { panic!("a polygon") };
+            big.push(Some(Geometry::Polygon([vec![vec![ring]], island].concat())), vec![Value::Int(k)]);
+        }
+        assert!(big.features.iter().all(|f| f.geometry.as_ref().unwrap().coord_count() > KEEP_WHOLE_COORDS));
+        let border: Vec<Coord> = border.into_iter().skip(50).step_by(50).collect();
+        // Each cell has its own four corners, and each neighbour the whole border.
+        for (cells, corners, want) in [(cells, corners, [(81, 0), (0, 0), (256, 0)]), (big, border, [(101, 0), (0, 0), (202, 0)])] {
+            let mut pts = Dataset::new("pts", GeometryType::Point, vec![]);
+            for c in &corners {
+                pts.push(Some(Geometry::Point(*c)), vec![]);
+            }
+            let mut multi = Dataset::new("multi", GeometryType::Point, vec![]);
+            multi.push(Some(Geometry::MultiPoint(corners)), vec![]);
+            let m = Map(HashMap::from([("cells".to_string(), cells), ("pts".to_string(), pts), ("multi".to_string(), multi)]));
+            // The points a tool writes, and those of them in no cell (Identity's rows without a `k`).
+            let count = |tool: &str, input: &str, with: &str| {
+                let out = layer(crate::run(tool, &m, &serde_json::json!({"input": input, with: "cells"})).unwrap());
+                let points = |f: &Feature| f.geometry.as_ref().map_or(0, Geometry::coord_count);
+                let in_none = out.features.iter().filter(|f| f.attrs.first() == Some(&Value::Null)).map(points).sum::<usize>();
+                (out.features.iter().map(points).sum::<usize>(), in_none)
+            };
+            let got = ["pts", "multi"].map(|i| [count("clip", i, "clip"), count("erase", i, "erase"), count("identity", i, "overlay")]);
+            assert_eq!(got, [want; 2], "(points, in no cell) of Clip, Erase and Identity");
+        }
+    }
+
+    /// Points on the border of two neighbours, one with a vertex more on it: the plane leaves a gap of a
+    /// rounding error between them, with some of the points in it, which their union closes.
+    #[test]
+    fn a_point_on_a_border_with_an_extra_vertex_is_kept() {
+        let at = |x: i32, y: i32| rustgis_geom::merc_to_lonlat(Coord::new(-12_579_000.0 + f64::from(x), 5_621_000.0 + f64::from(y)));
+        let mut two = Dataset::new("two", GeometryType::Polygon, vec![]);
+        for ring in [
+            [(-500, 0), (0, 0), (150, 100), (-500, 100), (-500, 0)].as_slice(),
+            [(0, 0), (1000, 0), (1000, 100), (150, 100), (45, 30), (0, 0)].as_slice(),
+        ] {
+            two.push(Some(Geometry::Polygon(vec![vec![ring.iter().map(|(x, y)| at(*x, *y)).collect()]])), vec![]);
+        }
+        let border: Vec<Coord> = (0..=50).map(|n| at(3 * n, 2 * n)).collect();
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![]);
+        for c in &border {
+            pts.push(Some(Geometry::Point(*c)), vec![]);
+        }
+        let mut multi = Dataset::new("multi", GeometryType::Point, vec![]);
+        multi.push(Some(Geometry::MultiPoint(border)), vec![]);
+        let m = Map(HashMap::from([("two".to_string(), two), ("pts".to_string(), pts), ("multi".to_string(), multi)]));
+        let count = |tool: &str, input: &str| {
+            let out = layer(crate::run(tool, &m, &serde_json::json!({"input": input, tool: "two"})).unwrap());
+            out.features.iter().filter_map(|f| f.geometry.as_ref()).map(Geometry::coord_count).sum::<usize>()
+        };
+        assert_eq!([count("clip", "pts"), count("clip", "multi"), count("erase", "multi")], [51, 51, 0]);
+    }
+
+    /// A point a float step off a square's edge, which the plane puts on it: Clip keeps it, Erase
+    /// removes it, and Identity has it in the square alone, on its own as in a multipoint.
+    #[test]
+    fn a_point_a_float_step_off_an_edge_is_on_one_side_of_it() {
+        let mut one = Dataset::new("one", GeometryType::Polygon, vec![Field::new("k", FieldType::Text)]);
+        let ring = [(-112.7317, 45.3), (-112.654, 45.3), (-112.654, 45.4), (-112.7317, 45.4), (-112.7317, 45.3)];
+        let square = Geometry::Polygon(vec![vec![ring.map(|(x, y)| Coord::new(x, y)).to_vec()]]);
+        one.push(Some(square), vec![Value::Text("a".into())]);
+        let off = Coord::new((-112.7317f64).next_down(), 45.33);
+        for g in [Geometry::Point(off), Geometry::MultiPoint(vec![Coord::new(-112.7, 45.32), off])] {
+            let points = g.coord_count();
+            let mut pts = Dataset::new("pts", GeometryType::Point, vec![]);
+            pts.push(Some(g), vec![]);
+            let m = Map(HashMap::from([("one".to_string(), one.clone()), ("pts".to_string(), pts)]));
+            let count = |tool: &str, with: &str| {
+                let out = layer(crate::run(tool, &m, &serde_json::json!({"input": "pts", with: "one"})).unwrap());
+                let of = |f: &Feature| f.geometry.as_ref().map_or(0, Geometry::coord_count);
+                (out.features.iter().map(of).sum::<usize>(), out.features.iter().filter(|f| f.attrs.first() == Some(&Value::Null)).count())
+            };
+            assert_eq!([count("clip", "clip").0, count("erase", "erase").0], [points, 0]);
+            assert_eq!(count("identity", "overlay"), (points, 0));
+        }
+    }
+
     #[test]
     fn union_adds_the_overlay_left_uncovered() {
         let m = parcels_and_zones();
@@ -21783,7 +22042,8 @@ mod tests {
         ]);
         let side: Vec<Coord> = ring(1.0)[..2].to_vec();
         zones.push(Geometry::Polygon(vec![vec![vec![side[0], Coord::new(1.5, 0.0), side[1], side[0]]]]));
-        let zones: Vec<Zone> = zones.iter().map(|g| Zone { row: 0, ext: g.extent(), poly: to_multipolygon(g).unwrap() }).collect();
+        let zones: Vec<Zone> =
+            zones.iter().map(|g| Zone { row: 0, ext: g.extent(), poly: to_multipolygon(g).unwrap(), own: None }).collect();
         let geo_whole = geo::Geometry::MultiPolygon(whole.clone());
         let at = |hits: Vec<&Zone>| hits.iter().map(|h| zones.iter().position(|z| std::ptr::eq(z, *h)).unwrap()).collect::<Vec<_>>();
         // What sends it down the prepared path, so the comparison is known to test that path.
@@ -22338,7 +22598,8 @@ mod tests {
         let mut ds = Dataset::new("input", GeometryType::Polygon, vec![]);
         ds.push(Some(geometry.clone()), vec![]);
         let mask = polygon_of(&sq(-2.0, -2.0, 4.0)).unwrap();
-        let zones: Vec<Zone> = (0..64).map(|row| Zone { row, ext: Extent::new(-2.0, -2.0, 2.0, 2.0), poly: mask.clone() }).collect();
+        let zones: Vec<Zone> =
+            (0..64).map(|row| Zone { row, ext: Extent::new(-2.0, -2.0, 2.0, 2.0), poly: mask.clone(), own: None }).collect();
         let index = ExtentIndex::new(zones.iter().map(|z| z.ext));
         let poles = AtPoles::new(zones.iter().map(|z| super::poles(&z.ext)));
         let estimated = overlay_scratch(&ds, &[0], &zones, (&index, &poles), true, None).unwrap();
@@ -23504,7 +23765,8 @@ mod tests {
     fn overlay_tools_charge_putting_vertices_back_to_polygons() {
         assert_eq!(putting_back_bytes(0), 0);
         assert_eq!(putting_back_bytes(800), 800 * 6 + 400 + KEEP_WHOLE_COORDS * 136);
-        let zones = vec![Zone { row: 0, ext: Extent::new(-2.0, -2.0, 2.0, 2.0), poly: polygon_of(&sq(-2.0, -2.0, 4.0)).unwrap() }];
+        let zones =
+            vec![Zone { row: 0, ext: Extent::new(-2.0, -2.0, 2.0, 2.0), poly: polygon_of(&sq(-2.0, -2.0, 4.0)).unwrap(), own: None }];
         let index = ExtentIndex::new(zones.iter().map(|z| z.ext));
         let poles = AtPoles::new(zones.iter().map(|z| super::poles(&z.ext)));
         let zone = sq(-2.0, -2.0, 4.0);
