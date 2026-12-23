@@ -124,7 +124,7 @@ pub fn commands() -> Vec<C> {
             .view()
             .params(r#"{"lon", "lat", "radius": metres, "layers"?: [names], "select"?: bool}"#),
         C::new("analysis.simulate", "Simulation", "Analyze › Workflows", simulate).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layer": polygons, "count"?: points per polygon, "seed"?: number, "field"?: numeric field (count per polygon from it, scaled by "rate"), "rate"?: number, "name"?: output}"#,
+            r#"{"layer": polygons, "count"?: points per polygon (default 100: above 100000 is capped at 100000, with a notice), "seed"?: number, "field"?: numeric field (count per polygon from it, scaled by "rate", also at most 100000), "rate"?: number, "name"?: output}"#,
         ),
         C::new("data.profile", "Data Engineering", "Analyze › Workflows", |s, p| {
             // All resident rows: completeness profiling is independent of map filters/selection.
@@ -5115,6 +5115,32 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     }
     let source = l.name.clone();
     let seed = f(p, "seed").map_or(42, |v| v.max(0.0) as u64);
+    // The most points a polygon gets: a `count` above it, and the polygons whose field asks for more.
+    const MOST_EACH: f64 = 100_000.0;
+    let (mut capped_count, mut over_limit) = (None, 0usize);
+    // Whether `random_points` makes points in row `r`: only in a polygon with an extent it can use.
+    let takes_points = |r: usize| {
+        polygons.features.geometry(r).is_some_and(|g| matches!(g, Geometry::Polygon(_)) && network::usable_polygon_extent(g.extent()))
+    };
+    // Rows that points were asked for in and that hold no polygon, and polygons whose random tries
+    // ran out, with the points made and tried for in them.
+    let (mut no_polygon, mut tried_out) = (0usize, (0usize, 0u64, 0u64));
+    let mut tally = |r: usize, wanted: usize, made: usize| {
+        if made >= wanted {
+            return;
+        }
+        match polygons.features.geometry(r) {
+            Some(Geometry::Polygon(_)) if takes_points(r) => {
+                tried_out = (tried_out.0 + 1, tried_out.1 + made as u64, tried_out.2 + wanted as u64);
+            }
+            // A polygon with an extent that can't be used is counted above.
+            Some(Geometry::Polygon(_)) => {}
+            // A point or line, which a layer of polygons can hold.
+            Some(_) => no_polygon += 1,
+            // No geometry of its own: a polygon left out for its place is counted above.
+            None => no_polygon += usize::from(l.dataset.features.geometry(r).is_none()),
+        }
+    };
     let pts: Vec<(usize, Coord)> = match ps(p, "field") {
         Some(fname) => {
             // A count per polygon from a field (e.g. population × rate).
@@ -5122,8 +5148,15 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
             let rate = f(p, "rate").unwrap_or(1.0).max(0.0);
             let mut out = Vec::new();
             for r in &rows {
-                let n = (l.dataset.value(*r, fi).as_f64().unwrap_or(0.0) * rate).round().clamp(0.0, 100_000.0) as usize;
-                out.extend(network::random_points(&polygons, &[*r], n, seed.wrapping_add(*r as u64)));
+                let asked = (l.dataset.value(*r, fi).as_f64().unwrap_or(0.0) * rate).round();
+                let n = asked.clamp(0.0, MOST_EACH) as usize;
+                let made = network::random_points(&polygons, &[*r], n, seed.wrapping_add(*r as u64));
+                // A cancel stops `random_points` with the points made so far: none of them is counted.
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                // Held to the limit only where points are made: a row left without any is said as that.
+                over_limit += usize::from(asked > MOST_EACH && takes_points(*r));
+                tally(*r, n, made.len());
+                out.extend(made);
                 if out.len() > 1_000_000 {
                     return Err("that would make more than a million points; lower the rate".into());
                 }
@@ -5131,11 +5164,26 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
             out
         }
         None => {
-            let per = f(p, "count").unwrap_or(100.0).clamp(1.0, 100_000.0) as usize;
+            let asked = f(p, "count").unwrap_or(100.0);
+            capped_count = (asked > MOST_EACH).then_some(asked);
+            let per = asked.clamp(1.0, MOST_EACH) as usize;
             if rows.len().saturating_mul(per) > 1_000_000 {
                 return Err("that would make more than a million points; lower the count".into());
             }
-            network::random_points(&polygons, &rows, per, seed)
+            let out = network::random_points(&polygons, &rows, per, seed);
+            // The points come polygon by polygon, in the order of `rows`, which names each row once
+            // (all of them, or a selection as `Layer::normalize_selection` leaves it). A cancel stops
+            // `random_points` with the points made so far, so the count looks at Cancel before its
+            // first row and as it goes.
+            let mut left = out.iter().peekable();
+            for (i, &r) in rows.iter().enumerate() {
+                if i & 1023 == 0 {
+                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                }
+                let made = std::iter::from_fn(|| left.next_if(|pt| pt.0 == r)).take(per).count();
+                tally(r, per, made);
+            }
+            out
         }
     };
     let mut ds = Dataset::new(name, GeometryType::Point, vec![Field::new("polygon", FieldType::Integer)]);
@@ -5153,25 +5201,73 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(notice) = query_notice {
         s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
     }
-    // One notice for the polygons left without points, whichever the reason (the two are apart:
-    // an unplaced polygon has no geometry left to measure).
-    let dropped = unplaced + unusable;
+    // One notice for the rows left without points, whichever the reason. No row is counted twice:
+    // an unplaced polygon has no geometry left to measure, and only a polygon has its extent
+    // counted. The rows are called polygons unless one of them holds none.
+    let dropped = unplaced + unusable + no_polygon;
     if dropped > 0 {
-        let why = match (unplaced > 0, unusable > 0) {
-            (true, false) => "have a place that can't be given in longitude/latitude".to_string(),
-            (false, true) => "have an empty, zero-area or non-finite extent".to_string(),
-            _ => format!(
-                "can't be used ({unplaced} with a place that can't be given in longitude/latitude, {unusable} with an empty, zero-area or non-finite extent)"
-            ),
+        let reasons = [
+            (unplaced, "a place that can't be given in longitude/latitude"),
+            (unusable, "an empty, zero-area or non-finite extent"),
+            (no_polygon, "no geometry, or a point or line rather than a polygon"),
+        ];
+        let found: Vec<_> = reasons.iter().filter(|(n, _)| *n > 0).collect();
+        let why = match found.as_slice() {
+            [(_, only)] => format!("have {only}"),
+            several => {
+                let each: Vec<_> = several.iter().map(|(n, reason)| format!("{n} with {reason}")).collect();
+                format!("can't be used ({})", each.join(", "))
+            }
         };
+        let what = if no_polygon > 0 { "feature(s)" } else { "polygon(s)" };
         s.say(rustgis_data::loss::Note::loss(
             rustgis_data::loss::LossCode::DroppedFeature,
-            format!("{}: {dropped} polygon(s) of {source} {why}, so no points are simulated in them", ds.name),
+            format!("{}: {dropped} {what} of {source} {why}, so no points are simulated in them", ds.name),
         ));
     }
     // The polygons looked at are the part of a layer read in place that was read for the view.
     if let Some(what) = looked_at {
         super::select::say_streamed_checked(s, id, what);
+    }
+    // A capped `count` is a parameter held to its range, not a loss (#4849).
+    if let Some(asked) = capped_count {
+        s.notify_text(
+            crate::notice_text::NoticeText::format(
+                "Simulation: count {asked} is above the most points a polygon takes ({max}): using {max}",
+                [("asked", asked.to_string().into()), ("max", MOST_EACH.to_string().into())],
+            ),
+            false,
+        );
+    }
+    if over_limit > 0 {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedOverLimit,
+            crate::notice_text::NoticeText::format(
+                "{name}: {n} polygon(s) of {source} have a count from the field above the most points a polygon takes ({max}): each gets at most {max}",
+                [
+                    ("name", ds.name.clone().into()),
+                    ("n", over_limit.to_string().into()),
+                    ("source", source.clone().into()),
+                    ("max", MOST_EACH.to_string().into()),
+                ],
+            ),
+        );
+    }
+    let (short, made, wanted) = tried_out;
+    if short > 0 {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedOverLimit,
+            crate::notice_text::NoticeText::format(
+                "{name}: the random tries ran out for {n} polygon(s) of {source}, with {made} of {wanted} points made: polygons that fill little of their extent use them up fastest",
+                [
+                    ("name", ds.name.clone().into()),
+                    ("n", short.to_string().into()),
+                    ("source", source.into()),
+                    ("made", made.to_string().into()),
+                    ("wanted", wanted.to_string().into()),
+                ],
+            ),
+        );
     }
     let nid = super::layer::add_dataset(s, ds);
     Ok(json!({"layer": nid, "points": n}))
