@@ -1305,7 +1305,7 @@ fn aggregate_in(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult
 
 #[cfg(test)]
 mod tests {
-    use rustgis_data::loss::LossCode::{DroppedFeature, DroppedGeometry};
+    use rustgis_data::loss::LossCode::{DroppedFeature, DroppedGeometry, DroppedRing};
 
     use super::*;
 
@@ -1414,7 +1414,7 @@ mod tests {
             vec![],
         );
         let r = grid(&One(shapes, None), &serde_json::json!({"resolution": 7, "area": "Input Layer", "input": "pts"})).unwrap();
-        assert!(r.messages[0].contains("2 polygon parts without a usable outline"), "{:?}", r.messages);
+        assert_eq!(coded(&r), [(DroppedGeometry, "Generate Tessellation: 2 polygon parts without a usable outline were left out")]);
         assert!(!layer(r).features.is_empty());
         // Corners past the poles aren't a longitude and latitude: with nothing else, the error says
         // why. A ring that runs on past the antimeridian is covered.
@@ -1601,6 +1601,50 @@ mod tests {
         none.push(line(), vec![Value::Float(1.0)]);
         let e = aggregate(&One(none, None), &serde_json::json!({"input": "pts"})).unwrap_err();
         assert!(e.contains("1 feature(s) left out") && e.contains("1 point without a usable position was left out"), "{e}");
+    }
+
+    /// The polygon parts, the holes and a point with no usable position that a layer's area leaves
+    /// out are coded losses with their counts, in every system. The features with no geometry or
+    /// an empty one are a plain notice with their count, as they have nothing to cover: the cells
+    /// are those of the usable polygon alone. A clean layer gives neither.
+    #[test]
+    fn the_parts_and_holes_left_out_are_coded() {
+        let square =
+            vec![Coord::new(-74.2, 4.5), Coord::new(-74.0, 4.5), Coord::new(-74.0, 4.7), Coord::new(-74.2, 4.7), Coord::new(-74.2, 4.5)];
+        // A hole of two points, an outline past the pole, and one with a corner that isn't a number.
+        let hole = vec![Coord::new(-74.1, 4.6), Coord::new(-74.05, 4.6)];
+        let tall = vec![Coord::new(0.0, 80.0), Coord::new(10.0, 80.0), Coord::new(10.0, 95.0), Coord::new(0.0, 80.0)];
+        let broken = vec![Coord::new(f64::NAN, 0.0), Coord::new(1.0, 0.0), Coord::new(1.0, 1.0), Coord::new(0.0, 0.0)];
+        let parts = "2 polygon parts without a usable outline were left out; 1 feature without a usable position was left out";
+        let whole = format!("Generate Tessellation: {parts}");
+        let holes = "Generate Tessellation: 1 hole without a usable outline was left out, so the area inside is covered too";
+        let nothing = "Generate Tessellation: 2 feature(s) left out, covering nothing: no geometry or an empty one";
+        for (system, res) in SYSTEMS {
+            let p = serde_json::json!({"system": system, "resolution": res, "area": "Input Layer", "input": "pts"});
+            let mut clean = Dataset::new("pts", GeometryType::Polygon, vec![]);
+            clean.push(Some(Geometry::Polygon(vec![vec![square.clone()]])), vec![]);
+            let clean = grid(&One(clean, None), &p).unwrap();
+            assert!(clean.losses.is_empty(), "{system}: {:?}", clean.losses);
+            assert_eq!(clean.messages.len(), 1, "{system}: {:?}", clean.messages);
+            let mut mixed = Dataset::new("pts", GeometryType::Polygon, vec![]);
+            for g in [
+                Some(Geometry::Polygon(vec![vec![square.clone(), hole.clone()], vec![tall.clone()]])),
+                Some(Geometry::Polygon(vec![vec![broken.clone()]])),
+                None,
+                Some(Geometry::Polygon(vec![])),
+                Some(Geometry::Point(Coord::new(f64::NAN, 0.0))),
+            ] {
+                mixed.push(g, vec![]);
+            }
+            let r = grid(&One(mixed, None), &p).unwrap();
+            assert_eq!(coded(&r), [(DroppedGeometry, whole.as_str()), (DroppedRing, holes)], "{system}");
+            // Said once: the run's message is of the cells alone, and what covers nothing is no loss.
+            assert!(!r.messages[0].contains("left out"), "{system}: {:?}", r.messages);
+            assert_eq!(r.messages[1..], [nothing], "{system}");
+            // The cells are the square's, as they were.
+            let ids = |d: &Dataset| (0..d.features.len()).map(|row| d.value(row, 0).to_string()).collect::<Vec<_>>();
+            assert_eq!(ids(&layer(r)), ids(&layer(clean)), "{system}");
+        }
     }
 
     /// Inputs with one layer, a view and a flat map projection: a plain plate carrée in metres,
@@ -1940,14 +1984,13 @@ mod tests {
         holed.push(Some(Geometry::Polygon(vec![vec![square.clone(), vec![Coord::new(-74.1, 4.6), Coord::new(-74.05, 4.6)]]])), vec![]);
         let p = serde_json::json!({"system": "H3", "resolution": 7, "area": "Input Layer", "input": "pts"});
         let r = grid(&One(holed, None), &p).unwrap();
-        assert!(
-            r.messages[0].contains("1 hole without a usable outline was left out, so the area inside is covered too"),
-            "{:?}",
-            r.messages
-        );
+        let hole = "Generate Tessellation: 1 hole without a usable outline was left out, so the area inside is covered too";
+        assert_eq!(coded(&r), [(DroppedRing, hole)]);
         let mut plain = Dataset::new("pts", GeometryType::Polygon, vec![]);
         plain.push(Some(Geometry::Polygon(vec![vec![square]])), vec![]);
-        assert!(!grid(&One(plain, None), &p).unwrap().messages[0].contains("hole"));
+        let clean = grid(&One(plain, None), &p).unwrap();
+        assert!(clean.losses.is_empty(), "{:?}", clean.losses);
+        assert!(!clean.messages[0].contains("hole"), "{:?}", clean.messages);
         for bad in [
             serde_json::json!({"system": 5}),
             serde_json::json!({"system": "H3", "resolution": 16}),
@@ -2025,11 +2068,11 @@ mod tests {
             &serde_json::json!({"system": "Hexagon", "resolution": 9}),
         )
         .unwrap();
-        assert!(
-            edge.messages[0].contains("cells were left out: their corners are outside what Plate Carrée reaches"),
-            "{:?}",
-            edge.messages
-        );
+        let [(DroppedGeometry, text)] = coded(&edge)[..] else { panic!("{:?}", edge.losses) };
+        assert!(text.starts_with("Generate Tessellation: "), "{text}");
+        assert!(text.ends_with(" cells were left out: their corners are outside what Plate Carrée reaches"), "{text}");
+        // Said once: the run's message is of the cells alone.
+        assert!(!edge.messages[0].contains("left out"), "{:?}", edge.messages);
         // A view whose every cell is such a cell makes no layer: it's refused, and said why.
         let e = grid(
             &Flat(points(&[]), Some(Extent::new(174.97, 0.0, 174.99, 0.02))),
