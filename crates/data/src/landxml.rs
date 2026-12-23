@@ -17,6 +17,9 @@ use rustgis_geom::Coord;
 use crate::raster::Crs;
 use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
+#[cfg(test)]
+mod irregular;
+
 /// LandXML file types (often plain `.xml`, read when its contents say so).
 pub const EXTENSIONS: &[&str] = &["landxml"];
 
