@@ -48,6 +48,21 @@ impl DbfEncoding {
         }
     }
 
+    /// Decode a whole text file, and count the U+FFFD its decoder put in place of bytes it rejects.
+    /// A single-byte set may pass a byte it has no letter for as a control character, which isn't
+    /// counted. The bytes are taken as they are: in a code page a byte order mark is ordinary
+    /// letters. A U+FFFD the file itself holds is counted once any byte is rejected.
+    pub(crate) fn decode_file(&self, bytes: &[u8]) -> (String, usize) {
+        use shapefile::dbase::Encoding as _;
+        let (text, malformed) = match self {
+            Self::Standard(encoding) => decode_in_pieces(encoding, bytes),
+            Self::Oem(_) => (self.decoder().decode(bytes).unwrap_or_else(|_| String::from_utf8_lossy(bytes)).into_owned(), false),
+            Self::Utf8 => (String::from_utf8_lossy(bytes).into_owned(), true),
+        };
+        let lost = if malformed { text.matches('\u{fffd}').count() } else { 0 };
+        (text, lost)
+    }
+
     /// Whether `text` holds bytes this encoding can't read. Its decoder puts U+FFFD in place of
     /// them without a word, so the read counts them itself ([`not_utf8`]). It asks the decoder
     /// `dbase` calls, so a count is of the values that were replaced. A DOS page gives every
@@ -130,6 +145,24 @@ impl DbfEncoding {
         match number {
             Ok(number) => Self::from_number(number),
             Err(_) => Self::from_label(&upper),
+        }
+    }
+}
+
+/// Decode a whole file's `bytes`, and say whether any were rejected. They go through a small buffer,
+/// as a decoder given a whole file takes three bytes of memory for each of its bytes.
+fn decode_in_pieces(encoding: &'static rs::Encoding, bytes: &[u8]) -> (String, bool) {
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut piece = String::with_capacity(1 << 16);
+    let (mut text, mut malformed, mut rest) = (String::with_capacity(bytes.len()), false, bytes);
+    loop {
+        let (result, read, rejected) = decoder.decode_to_string(rest, &mut piece, true);
+        text.push_str(&piece);
+        piece.clear();
+        malformed |= rejected;
+        rest = rest.get(read..).unwrap_or_default();
+        if result == rs::CoderResult::InputEmpty {
+            return (text, malformed);
         }
     }
 }
