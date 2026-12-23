@@ -1,6 +1,6 @@
 //! The character set of a MIF's text and its MID's: the one the header's `Charset` names.
 
-use super::{read, words};
+use super::read;
 use crate::dbf::DbfEncoding;
 use crate::loss::{LossCode, Note};
 use crate::{Dataset, ReadReport, Result};
@@ -36,11 +36,57 @@ fn encoding_of(charset: &str) -> Option<DbfEncoding> {
     DbfEncoding::parse(page).ok()
 }
 
+/// The next word in a MIF header, with quoted strings as single words (quotes dropped),
+/// returning its bytes without allocating the whole file.
+fn next_header_word<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    while let Some(&b) = bytes.get(*pos) {
+        if !b.is_ascii_whitespace() {
+            break;
+        }
+        *pos += 1;
+    }
+    let &first = bytes.get(*pos)?;
+    if first == b'"' {
+        *pos += 1;
+        let start = *pos;
+        while let Some(&b) = bytes.get(*pos) {
+            if b == b'"' {
+                let word = bytes.get(start..*pos)?;
+                *pos += 1;
+                return Some(word);
+            }
+            *pos += 1;
+        }
+        return bytes.get(start..);
+    }
+    let start = *pos;
+    while let Some(&b) = bytes.get(*pos) {
+        if b.is_ascii_whitespace() || b == b'"' {
+            break;
+        }
+        *pos += 1;
+    }
+    bytes.get(start..*pos)
+}
+
 /// The character set a MIF's header names (`Charset "WindowsLatin1"`), if any.
 fn charset(mif: &[u8]) -> Option<String> {
-    let head = words(&String::from_utf8_lossy(mif.get(..mif.len().min(4096)).unwrap_or(mif)));
-    let mut header = head.into_iter().take_while(|w| !w.eq_ignore_ascii_case("COLUMNS") && !w.eq_ignore_ascii_case("DATA"));
-    header.find(|w| w.eq_ignore_ascii_case("CHARSET")).and_then(|_| header.next())
+    let mif = mif.strip_prefix(b"\xef\xbb\xbf").unwrap_or(mif);
+    let mut pos = 0;
+    while let Some(word) = next_header_word(mif, &mut pos) {
+        if word.eq_ignore_ascii_case(b"COLUMNS") || word.eq_ignore_ascii_case(b"DATA") {
+            return None;
+        }
+        if word.eq_ignore_ascii_case(b"CHARSET") {
+            let value = next_header_word(mif, &mut pos)?;
+            if value.eq_ignore_ascii_case(b"COLUMNS") || value.eq_ignore_ascii_case(b"DATA") {
+                return None;
+            }
+            let capped = value.get(..value.len().min(256)).unwrap_or(value);
+            return Some(String::from_utf8_lossy(capped).into_owned());
+        }
+    }
+    None
 }
 
 /// Reads a MIF file's bytes and its MID's. Both are UTF-8, or else in the character set the MIF's
@@ -178,5 +224,23 @@ mod tests {
         assert_eq!(encoding_codes(&report.messages), [LossCode::ChangedEncoding]);
         let note = report.messages.iter().find(|n| n.loss == Some(LossCode::ChangedEncoding)).unwrap();
         assert!(note.text.contains("3 characters") && note.text.contains("1 in the .mif, 2 in the .mid"), "{note:?}");
+    }
+
+    #[test]
+    fn literal_replacement_character_is_not_counted_as_malformed() {
+        // Literal U+FFFD (EF BF BD) beside one invalid UTF-8 byte (FF): only the invalid byte counts.
+        let (got, notes) = text("Charset \"UTF-8\"\n", b"\xef\xbf\xbd\xff");
+        assert_eq!(got, "\u{fffd}\u{fffd}");
+        assert_eq!(encoding_codes(&notes), [LossCode::ChangedEncoding]);
+        let note = notes.iter().find(|n| n.loss == Some(LossCode::ChangedEncoding)).unwrap();
+        assert!(note.text.contains("1 character ") && note.text.contains("0 in the .mif, 1 in the .mid"), "{note:?}");
+    }
+
+    #[test]
+    fn charset_past_4096_bytes_of_header_is_read() {
+        let padding = " ".repeat(5000);
+        let (got, notes) = text(&format!("{padding}Charset \"WindowsCyrillic\"\n"), b"\xcc\xee\xf1\xea\xe2\xe0");
+        assert_eq!(got, "Москва");
+        assert!(encoding_codes(&notes).is_empty(), "{notes:?}");
     }
 }

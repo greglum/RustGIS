@@ -48,19 +48,17 @@ impl DbfEncoding {
         }
     }
 
-    /// Decode a whole text file, and count the U+FFFD its decoder put in place of bytes it rejects.
+    /// Decode a whole text file, and count the malformed sequences its decoder replaced with U+FFFD.
     /// A single-byte set may pass a byte it has no letter for as a control character, which isn't
     /// counted. The bytes are taken as they are: in a code page a byte order mark is ordinary
-    /// letters. A U+FFFD the file itself holds is counted once any byte is rejected.
+    /// letters. Literal U+FFFD characters already in the file aren't counted.
     pub(crate) fn decode_file(&self, bytes: &[u8]) -> (String, usize) {
         use shapefile::dbase::Encoding as _;
-        let (text, malformed) = match self {
+        match self {
             Self::Standard(encoding) => decode_in_pieces(encoding, bytes),
-            Self::Oem(_) => (self.decoder().decode(bytes).unwrap_or_else(|_| String::from_utf8_lossy(bytes)).into_owned(), false),
-            Self::Utf8 => (String::from_utf8_lossy(bytes).into_owned(), true),
-        };
-        let lost = if malformed { text.matches('\u{fffd}').count() } else { 0 };
-        (text, lost)
+            Self::Oem(_) => (self.decoder().decode(bytes).unwrap_or_else(|_| String::from_utf8_lossy(bytes)).into_owned(), 0),
+            Self::Utf8 => decode_in_pieces(rs::UTF_8, bytes),
+        }
     }
 
     /// Whether `text` holds bytes this encoding can't read. Its decoder puts U+FFFD in place of
@@ -149,20 +147,25 @@ impl DbfEncoding {
     }
 }
 
-/// Decode a whole file's `bytes`, and say whether any were rejected. They go through a small buffer,
-/// as a decoder given a whole file takes three bytes of memory for each of its bytes.
-fn decode_in_pieces(encoding: &'static rs::Encoding, bytes: &[u8]) -> (String, bool) {
+/// Decode a whole file's `bytes`, and count the malformed sequences replaced with U+FFFD. They go
+/// through a small buffer, as a decoder given a whole file takes three bytes of memory for each of
+/// its bytes.
+fn decode_in_pieces(encoding: &'static rs::Encoding, bytes: &[u8]) -> (String, usize) {
     let mut decoder = encoding.new_decoder_without_bom_handling();
     let mut piece = String::with_capacity(1 << 16);
-    let (mut text, mut malformed, mut rest) = (String::with_capacity(bytes.len()), false, bytes);
+    let (mut text, mut lost, mut rest) = (String::with_capacity(bytes.len()), 0usize, bytes);
     loop {
-        let (result, read, rejected) = decoder.decode_to_string(rest, &mut piece, true);
+        let (result, read) = decoder.decode_to_string_without_replacement(rest, &mut piece, true);
         text.push_str(&piece);
         piece.clear();
-        malformed |= rejected;
         rest = rest.get(read..).unwrap_or_default();
-        if result == rs::CoderResult::InputEmpty {
-            return (text, malformed);
+        match result {
+            rs::DecoderResult::InputEmpty => return (text, lost),
+            rs::DecoderResult::OutputFull => {}
+            rs::DecoderResult::Malformed(_, _) => {
+                text.push('\u{fffd}');
+                lost += 1;
+            }
         }
     }
 }
