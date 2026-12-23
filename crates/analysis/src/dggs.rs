@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 
 use geo::{PreparedGeometry, Relate};
+use rustgis_data::loss::{LossCode, LossMessage};
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value};
 use rustgis_geom::{Coord, Extent};
 use s2::region::Region;
@@ -1191,7 +1192,8 @@ fn aggregate_in(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult
     // Per cell: its points, and the field's sum and how many values it had (a feature's value
     // once in each cell, however many of a multipoint's points fall in it).
     let mut by: HashMap<u64, (u64, f64, u64)> = HashMap::new();
-    let mut outside = 0usize;
+    // Features with no point to count, and points no cell can be found for.
+    let (mut skipped, mut outside) = (0usize, 0usize);
     control::check()?;
     let mut pace = Pace::default();
     control::begin(rows.len());
@@ -1203,8 +1205,11 @@ fn aggregate_in(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult
         }
         let pts: Vec<Coord> = match ds.features.geometry(r) {
             Some(Geometry::Point(c)) => vec![*c],
-            Some(Geometry::MultiPoint(cs)) => cs.clone(),
-            _ => continue,
+            Some(Geometry::MultiPoint(cs)) if !cs.is_empty() => cs.clone(),
+            _ => {
+                skipped += 1;
+                continue;
+            }
         };
         let v = field.and_then(|i| ds.value(r, i).as_f64()).filter(|v| v.is_finite());
         let mut credited: HashSet<u64> = HashSet::new();
@@ -1235,8 +1240,12 @@ fn aggregate_in(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult
         }
     }
     control::finish();
+    let skipped_note = (skipped > 0)
+        .then(|| format!("{skipped} feature(s) left out: no geometry, an empty one, or a line or polygon rather than a point"));
+    let outside_note = (outside > 0).then(|| left_out(outside, "point", "position"));
     if by.is_empty() {
-        let why = if outside > 0 { format!(": {}", left_out(outside, "point", "position")) } else { String::new() };
+        let notes: Vec<&str> = skipped_note.iter().chain(outside_note.iter()).map(String::as_str).collect();
+        let why = if notes.is_empty() { String::new() } else { format!(": {}", notes.join("; ")) };
         return Err(format!("{name} has no points to count{why}"));
     }
     let mut fields = g.fields();
@@ -1269,29 +1278,34 @@ fn aggregate_in(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult
         }
         out.push(Some(polygon), attrs);
     }
+    let undrawn_note = (undrawn > 0).then(|| format!("{}, and so were the {unplaced} points in them", undrawable(undrawn, &g)));
     if out.features.is_empty() && undrawn > 0 {
-        return Err(format!(
-            "No cell holding {name}'s points could be drawn: {}, and so were the {unplaced} points in them",
-            undrawable(undrawn, &g)
-        ));
+        // What was left out before the cells were drawn is said with them.
+        let notes: Vec<&str> = undrawn_note.iter().chain(&skipped_note).chain(&outside_note).map(String::as_str).collect();
+        return Err(format!("No cell holding {name}'s points could be drawn: {}", notes.join("; ")));
     }
     let n = out.features.len();
-    let mut msg = match system {
+    let msg = match system {
         System::A5 => format!("{n} cells at resolution {res} ({:.6} km² each) hold the points", a5::cell_area(res) / 1e6),
         s => format!("{n} {} cells at resolution {res} ({:.6} km² each on average) hold the points", s.name(), total / n.max(1) as f64),
     };
-    if outside > 0 {
-        msg.push_str(&format!("; {}", left_out(outside, "point", "position")));
+    // One notice for each kind: the features left out whole, and the points with no place, their
+    // own or their cell's.
+    let said = |notes: &[String]| format!("Aggregate Points to Grid: {}", notes.join("; "));
+    let unplaced_notes: Vec<String> = outside_note.into_iter().chain(undrawn_note).collect();
+    let mut losses = Vec::new();
+    if let Some(note) = skipped_note {
+        losses.push(LossMessage { code: LossCode::DroppedFeature, text: said(&[note]) });
     }
-    if undrawn > 0 {
-        msg.push_str(&format!("; {}, and so were the {unplaced} points in them", undrawable(undrawn, &g)));
+    if !unplaced_notes.is_empty() {
+        losses.push(LossMessage { code: LossCode::DroppedGeometry, text: said(&unplaced_notes) });
     }
-    Ok(ToolResult { findings: None, losses: Vec::new(), output: Output::Layer(out), messages: vec![msg] })
+    Ok(ToolResult { findings: None, losses, output: Output::Layer(out), messages: vec![msg] })
 }
 
 #[cfg(test)]
 mod tests {
-    use rustgis_data::loss::LossCode::{self, DroppedFeature, DroppedGeometry};
+    use rustgis_data::loss::LossCode::{DroppedFeature, DroppedGeometry};
 
     use super::*;
 
