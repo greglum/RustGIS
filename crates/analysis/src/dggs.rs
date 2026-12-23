@@ -1291,6 +1291,8 @@ fn aggregate_in(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult
 
 #[cfg(test)]
 mod tests {
+    use rustgis_data::loss::LossCode::{self, DroppedFeature, DroppedGeometry};
+
     use super::*;
 
     /// Inputs with one layer and a view.
@@ -1320,6 +1322,11 @@ mod tests {
             Output::Layer(d) => d,
             _ => panic!("a layer"),
         }
+    }
+
+    /// The losses a run gives, each its code and text.
+    fn coded(r: &ToolResult) -> Vec<(LossCode, &str)> {
+        r.losses.iter().map(|l| (l.code, l.text.as_str())).collect()
     }
 
     /// Equal areas at a resolution, against A5's own count of the Earth's cells; every cell's
@@ -1504,7 +1511,7 @@ mod tests {
         let d = layer(aggregate(&inp, &serde_json::json!({"input": "pts", "resolution": 12, "field": "v"})).unwrap());
         assert_eq!(d.features.len(), 2);
         let left = aggregate(&inp, &serde_json::json!({"input": "pts", "resolution": 12})).unwrap();
-        assert!(left.messages[0].contains("1 point without a usable position was left out"), "{:?}", left.messages);
+        assert_eq!(coded(&left), [(DroppedGeometry, "Aggregate Points to Grid: 1 point without a usable position was left out")]);
         let row = (0..2).find(|r| d.value(*r, 3).as_f64() == Some(3.0)).expect("three points in Sorriso's cell");
         let area = d.value(row, 2).as_f64().unwrap();
         assert!((d.value(row, 4).as_f64().unwrap() - 3.0 / area).abs() < 1e-9);
@@ -1534,6 +1541,52 @@ mod tests {
         ] {
             assert!(aggregate(&inp, &bad).is_err(), "{bad}");
         }
+    }
+
+    /// The features with no point to count are a coded loss with their count, and so are the points
+    /// a system can't place, in every system; the rest are counted as before. A clean layer gives
+    /// no loss, and one with nothing to count is refused, and said why.
+    #[test]
+    fn the_features_and_points_left_out_are_coded() {
+        let line = || Some(Geometry::Line(vec![vec![Coord::new(10.75, 59.91), Coord::new(10.76, 59.92)]]));
+        let ring = vec![Coord::new(10.0, 59.0), Coord::new(11.0, 59.0), Coord::new(11.0, 60.0), Coord::new(10.0, 59.0)];
+        // A multipoint with one point to count and one without a position: its value still counts.
+        let half = Geometry::MultiPoint(vec![Coord::new(10.75, 59.91), Coord::new(f64::NAN, 0.0)]);
+        let features =
+            "Aggregate Points to Grid: 4 feature(s) left out: no geometry, an empty one, or a line or polygon rather than a point";
+        let one = "Aggregate Points to Grid: 1 point without a usable position was left out";
+        let two = "Aggregate Points to Grid: 2 points without a usable position were left out";
+        for (system, res) in SYSTEMS {
+            let p = serde_json::json!({"system": system, "resolution": res.min(5), "input": "pts", "field": "v"});
+            let clean = aggregate(&One(points(&[(10.75, 59.91, 5.0)]), None), &p).unwrap();
+            assert!(clean.losses.is_empty(), "{system}: {:?}", clean.losses);
+            let mut mixed = points(&[(10.75, 59.91, 5.0), (0.0, 89.0, 1.0)]);
+            let polygon = Some(Geometry::Polygon(vec![vec![ring.clone()]]));
+            for (g, v) in
+                [(None, 20.0), (line(), 40.0), (Some(Geometry::MultiPoint(vec![])), 80.0), (polygon, 160.0), (Some(half.clone()), 2.0)]
+            {
+                mixed.push(g, vec![Value::Float(v)]);
+            }
+            let r = aggregate(&One(mixed, None), &p).unwrap();
+            // Only the hexagon grid, on Web Mercator here, doesn't reach 89° north.
+            let (position, held) = match system {
+                "Hexagon" => (two, (2.0, 7.0)),
+                _ => (one, (3.0, 8.0)),
+            };
+            assert_eq!(coded(&r), [(DroppedFeature, features), (DroppedGeometry, position)], "{system}");
+            // Said once: the run's message is of the cells alone.
+            assert!(!r.messages[0].contains("left out"), "{system}: {:?}", r.messages);
+            let d = layer(r);
+            let total = |name: &str| {
+                let i = d.field_index(name).unwrap();
+                (0..d.features.len()).map(|r| d.value(r, i).as_f64().unwrap()).sum::<f64>()
+            };
+            assert_eq!((total("count"), total("v_sum")), held, "{system}");
+        }
+        let mut none = points(&[(f64::NAN, 0.0, 1.0)]);
+        none.push(line(), vec![Value::Float(1.0)]);
+        let e = aggregate(&One(none, None), &serde_json::json!({"input": "pts"})).unwrap_err();
+        assert!(e.contains("1 feature(s) left out") && e.contains("1 point without a usable position was left out"), "{e}");
     }
 
     /// Inputs with one layer, a view and a flat map projection: a plain plate carrée in metres,
@@ -1677,7 +1730,8 @@ mod tests {
                     // never put in the edge cell its latitude would be clamped to.
                     let inp = One(points(&[(x, y, 1.0), (-74.08, 4.6, 1.0)]), None);
                     let r = aggregate(&inp, &serde_json::json!({"system": system, "resolution": res, "input": "pts"})).unwrap();
-                    assert!(r.messages[0].contains("1 point without a usable position was left out"), "{x},{y}: {:?}", r.messages);
+                    let left = "Aggregate Points to Grid: 1 point without a usable position was left out";
+                    assert_eq!(coded(&r), [(DroppedGeometry, left)], "{x},{y}");
                     assert_eq!(layer(r).features.len(), 1);
                     continue;
                 }
@@ -1972,21 +2026,24 @@ mod tests {
             e.contains("No cell at resolution 5 could be drawn: 1 cell was left out: its corners are outside what Plate Carrée reaches"),
             "{e}"
         );
-        // Points in such a cell are left out with it, and said to be.
-        let at_edge = Flat(points(&[(174.999, 1.0, 1.0), (174.998, 1.2, 1.0), (172.5, 1.0, 1.0)]), None);
+        // Points in such a cell are left out with it, and said to be, in the one notice that
+        // also counts a point with no position.
+        let at_edge = Flat(points(&[(174.999, 1.0, 1.0), (174.998, 1.2, 1.0), (172.5, 1.0, 1.0), (f64::NAN, 0.0, 1.0)]), None);
         let by = aggregate(&at_edge, &serde_json::json!({"system": "Hexagon", "input": "pts", "resolution": 9})).unwrap();
-        assert!(by.messages[0].contains("reaches, and so were the 2 points in them"), "{:?}", by.messages);
+        let [(DroppedGeometry, text)] = coded(&by)[..] else { panic!("{:?}", by.losses) };
+        assert!(text.contains("1 point without a usable position was left out; 2 cells were left out"), "{text}");
+        assert!(text.contains("reaches, and so were the 2 points in them"), "{text}");
         assert_eq!(layer(by).features.len(), 1);
-        // With every point in such a cell there's no layer: refused, and said why.
-        let e = aggregate(
-            &Flat(points(&[(174.999, 1.0, 1.0), (174.998, 1.2, 1.0)]), None),
-            &serde_json::json!({"system": "Hexagon", "input": "pts", "resolution": 9}),
-        )
-        .unwrap_err();
+        // With every point in such a cell there's no layer: refused, and said why, with what else
+        // was left out.
+        let mut none = points(&[(174.999, 1.0, 1.0), (174.998, 1.2, 1.0), (f64::NAN, 0.0, 1.0)]);
+        none.push(Some(Geometry::Line(vec![vec![Coord::new(172.5, 1.0), Coord::new(172.6, 1.0)]])), vec![Value::Float(1.0)]);
+        let e = aggregate(&Flat(none, None), &serde_json::json!({"system": "Hexagon", "input": "pts", "resolution": 9})).unwrap_err();
         assert!(
             e.contains("No cell holding pts's points could be drawn: 2 cells were left out") && e.contains("so were the 2 points in them"),
             "{e}"
         );
+        assert!(e.contains("1 feature(s) left out") && e.contains("1 point without a usable position was left out"), "{e}");
         let kept = layer(edge);
         assert!(!kept.features.is_empty());
         assert!(kept.features.iter().all(|f| match &f.geometry {
