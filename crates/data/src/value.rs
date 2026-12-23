@@ -643,6 +643,23 @@ pub fn cmp_values<'a, 'b>(x: impl Into<ValueRef<'a>>, y: impl Into<ValueRef<'b>>
     cmp_value_refs(x.into(), y.into())
 }
 
+/// Orders two texts by their letters, each folded on its own ([`fold_case`]). A sort compares its
+/// texts many times over, so the ASCII letters both start with are compared as bytes: each folds to
+/// its own lower case alone, and equal ones don't change the order of what follows them. From the
+/// first other letter in either text, both are folded letter by letter: `ſ` sorts as `s`.
+fn cmp_folded(a: &str, b: &str) -> std::cmp::Ordering {
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let same = x.iter().zip(y).take_while(|(p, q)| p.is_ascii() && p.eq_ignore_ascii_case(q)).count();
+    let (p, q) = (x.get(same), y.get(same));
+    if p.is_none_or(u8::is_ascii) && q.is_none_or(u8::is_ascii) {
+        // A text that ends here is the start of the other, and comes first.
+        return p.map(u8::to_ascii_lowercase).cmp(&q.map(u8::to_ascii_lowercase));
+    }
+    // Only ASCII precedes `same`, so a letter starts there in both texts.
+    let (a, b) = a.get(same..).zip(b.get(same..)).unwrap_or((a, b));
+    a.chars().flat_map(fold_case).cmp(b.chars().flat_map(fold_case))
+}
+
 fn cmp_value_refs(x: ValueRef<'_>, y: ValueRef<'_>) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     /// A number's kind, the tie-break between equal values: true/false, then whole, then decimal.
@@ -664,7 +681,7 @@ fn cmp_value_refs(x: ValueRef<'_>, y: ValueRef<'_>) -> std::cmp::Ordering {
         (ValueRef::Date(_) | ValueRef::DateTime(_), _) => {
             x.temporal_key().cmp(&y.temporal_key()).then_with(|| if x == y { Ordering::Equal } else { x.to_string().cmp(&y.to_string()) })
         }
-        (ValueRef::Text(a), ValueRef::Text(b)) => a.chars().flat_map(fold_case).cmp(b.chars().flat_map(fold_case)).then_with(|| a.cmp(b)),
+        (ValueRef::Text(a), ValueRef::Text(b)) => cmp_folded(a, b).then_with(|| a.cmp(b)),
         (ValueRef::Null, ValueRef::Null) => Ordering::Equal,
         _ => cmp_number_refs(x, y).then_with(|| kind(x).cmp(&kind(y))),
     })
