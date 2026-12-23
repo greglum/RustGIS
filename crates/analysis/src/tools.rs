@@ -24080,6 +24080,111 @@ mod tests {
         }
     }
 
+    /// Whatever a search rules out unmeasured, it finds what measuring every feature does, bit for
+    /// bit: the nearest (the first of several equally near), within a limit too, and every feature
+    /// within a distance. Points, squares and lines in towns, some twice at one place, near the
+    /// equator, far north, across the antimeridian and around a pole.
+    #[test]
+    fn distance_searches_find_what_measuring_everything_does() {
+        let mut state = 7u64;
+        let mut random = move || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for (lon, lat, spread) in [(10.0, 0.0, 0.5f64), (20.0, 72.0, 0.5), (180.0, -17.0, 0.5), (0.0, 89.9, 0.3)] {
+            // A place up to `by` degrees of latitude from another, about as far in longitude.
+            let mut beside = |x: f64, y: f64, by: f64| {
+                let wide = (by / y.to_radians().cos().max(1e-9)).min(180.0);
+                let (x, y) = (x + wide * (2.0 * random() - 1.0), (y + by * (2.0 * random() - 1.0)).min(90.0));
+                Coord::new((x + 180.0).rem_euclid(360.0) - 180.0, y)
+            };
+            let shape = |i: usize, c: Coord| {
+                // Away from ±180° and the pole, so no shape passes them.
+                let (x, y) = (if c.x > 0.0 { c.x - 0.002 } else { c.x + 0.002 }, c.y - 0.002);
+                match i % 3 {
+                    0 => Geometry::Point(c),
+                    1 => Geometry::Line(vec![vec![c, Coord::new(x, y)]]),
+                    _ => Geometry::Polygon(vec![vec![vec![c, Coord::new(x, c.y), Coord::new(x, y), Coord::new(c.x, y), c]]]),
+                }
+            };
+            let towns: Vec<Coord> = (0..6).map(|_| beside(lon, lat, spread)).collect();
+            let mut geoms: Vec<Geometry> = Vec::new();
+            for i in 0..120 {
+                let town = towns[i % towns.len()];
+                geoms.push(if i % 10 == 9 { geoms[i - 6].clone() } else { shape(i, beside(town.x, town.y, 0.01)) });
+            }
+            let feats: Vec<Located<'_>> =
+                geoms.iter().enumerate().map(|(row, geom)| Located { row, ext: geom.extent(), geo: to_geo(geom), geom }).collect();
+            let index = ExtentIndex::new(feats.iter().map(|f| f.ext));
+            let nearby = Nearby { feats: &feats, index: &index };
+            let bits = |found: &[(usize, f64)]| found.iter().map(|(i, d)| (*i, d.to_bits())).collect::<Vec<_>>();
+            for i in 0..12 {
+                let t = shape(i, beside(lon, lat, spread));
+                let (ext, geo) = (t.extent(), to_geo(&t));
+                let mut all: Vec<(usize, f64)> =
+                    feats.iter().enumerate().filter_map(|(i, f)| Some((i, ground_distance(&t, &geo, f.geom, &f.geo)?))).collect();
+                all.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let (nearest, middle) = (all[0], all[all.len() / 2]);
+                let found = |limit| nearby.closest(&t, &ext, &geo, limit, None).map(|(i, d)| (i, d.to_bits()));
+                let first = Some((nearest.0, nearest.1.to_bits()));
+                let at = format!("target {i} by {lon}, {lat}");
+                // Without a limit, and with limits of just the nearest's distance and well past it.
+                for limit in [None, Some(nearest.1), Some(middle.1)] {
+                    assert_eq!(found(limit), first, "{at}, {limit:?}");
+                }
+                let within: Vec<_> = all.iter().copied().filter(|(_, d)| *d <= middle.1 * (1.0 + 1e-9) + 1e-6).collect();
+                assert_eq!(bits(&nearby.all_within(&t, &ext, &geo, middle.1)), bits(&within), "{at}");
+                assert!(nearby.any_within(&t, &ext, &geo, nearest.1).unwrap(), "{at}");
+                if nearest.1 > 1.0 {
+                    assert_eq!(found(Some(nearest.1 * 0.99)), None, "{at}");
+                    assert!(!nearby.any_within(&t, &ext, &geo, nearest.1 * 0.99).unwrap(), "{at}");
+                }
+            }
+        }
+        // Where the plane and the measure part from the extents, and a search still finds what they
+        // give: vertices that are no place (one taken as the pole, where the target is, and a line on
+        // past the target), features opposite the target on the globe, whose first plane can be
+        // centered on it, and longitudes so large that the plane holds two as one.
+        let line = |a: (f64, f64), b: (f64, f64)| Geometry::Line(vec![vec![Coord::new(a.0, a.1), Coord::new(b.0, b.1)]]);
+        let (inf, opposite) = (f64::INFINITY, line((166.0, -18.0), (166.0, -18.001)));
+        for (at, geoms, limit) in [
+            ((0.0, 90.0), vec![Geometry::MultiPoint(vec![Coord::new(0.0, inf), Coord::new(90.0, 89.0)])], 111_000.0),
+            ((1.0, 0.0), vec![line((0.0, 0.0), (inf, 0.0))], 111_000.0),
+            ((-14.0, 18.0), vec![opposite.clone()], 12_000_000.0),
+            ((-14.0, 18.0), vec![line((96.0, 18.0), (96.0, 18.001)), opposite], inf),
+            ((-505.0, 6.0), vec![line((-325.00000000000006, -6.0), (-325.00000000000006, -6.001))], 12_000_000.0),
+            ((6_755_399_441_055_747.0, 0.0), vec![Geometry::Point(Coord::new(6_755_399_441_055_748.0, 0.0))], 111_000.0),
+        ] {
+            let t = Geometry::Point(Coord::new(at.0, at.1));
+            let (ext, geo) = (t.extent(), to_geo(&t));
+            let feats: Vec<_> =
+                geoms.iter().enumerate().map(|(row, geom)| Located { row, ext: geom.extent(), geo: to_geo(geom), geom }).collect();
+            let index = ExtentIndex::new(feats.iter().map(|f| f.ext));
+            let nearby = Nearby { feats: &feats, index: &index };
+            let mut all: Vec<(usize, f64)> =
+                feats.iter().enumerate().filter_map(|(i, f)| Some((i, ground_distance(&t, &geo, f.geom, &f.geo)?))).collect();
+            all.retain(|(_, d)| *d <= limit);
+            all.sort_by(|a, b| a.1.total_cmp(&b.1));
+            assert_eq!(nearby.closest(&t, &ext, &geo, limit.is_finite().then_some(limit), None), all.first().copied(), "{at:?}");
+            assert_eq!(nearby.all_within(&t, &ext, &geo, limit), all, "{at:?}");
+            assert_eq!(nearby.any_within(&t, &ext, &geo, limit).unwrap(), !all.is_empty(), "{at:?}");
+        }
+    }
+
+    /// Whether any feature is within a distance is looked for under Cancel however few of them are
+    /// measured: these are each nearer than it to the north and to the east, but farther off.
+    #[test]
+    fn a_search_that_finds_nothing_looks_at_cancel() {
+        let (target, off) = (Geometry::Point(Coord::new(0.0, 0.0)), Geometry::Point(Coord::new(0.008, 0.008)));
+        let feats: Vec<_> =
+            (0..ANY_WITHIN_CHECK_EVERY).map(|row| Located { row, ext: off.extent(), geo: to_geo(&off), geom: &off }).collect();
+        let index = ExtentIndex::new(feats.iter().map(|f| f.ext));
+        let nearby = Nearby { feats: &feats, index: &index };
+        let control = crate::control::Control::cancelled_at_look(1);
+        let run = crate::run_under("Search", &control, || nearby.any_within(&target, &target.extent(), &to_geo(&target), 1000.0));
+        assert!(run.is_err() && control.looked() == 1, "{run:?}, {} looks", control.looked());
+    }
+
     /// Features searched on several threads find the same nearest features, distances and points
     /// as on one thread, in input order (#1252), the same layer as both included.
     #[test]
