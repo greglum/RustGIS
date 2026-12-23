@@ -352,6 +352,78 @@ mod tests {
         assert_eq!(polys.features[0].attrs[4], Value::Text("urn:1".into()));
     }
 
+    /// What an item carries besides what is read is said once for the feed, with its count and
+    /// code: a depth in `georss:elev`, an author, an enclosure. What is read, in RSS's and Atom's
+    /// spellings, a place given twice, an empty element and the details of an item left out whole
+    /// are not, and what is read stays as it was.
+    #[test]
+    fn details_this_reader_doesnt_keep_are_said() {
+        let lossy = r#"<rss version="2.0" xmlns:georss="http://www.georss.org/georss" xmlns:dc="http://purl.org/dc/elements/1.1/">
+<channel><title>Quakes</title>
+<item><title>M 5.8</title><link>https://x.org/1</link><description>near</description><pubDate>Sat, 19 Dec 2026 21:36:22 GMT</pubDate>
+<guid>urn:1</guid><category>Past Week</category><georss:point>38.91 43.7259</georss:point><georss:elev>-10000</georss:elev>
+<georss:elev>-9000</georss:elev><dc:creator>us</dc:creator><enclosure url="https://x.org/1.jpg" length="1" type="image/jpeg"/></item>
+<item><title>Fault</title><georss:line>45 -110 46 -111</georss:line><georss:elev>-5000</georss:elev></item>
+<item><title>No place</title><georss:elev>-7000</georss:elev><author>left out whole</author></item>
+</channel></rss>"#;
+        let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom" xmlns:georss="http://www.georss.org/georss">
+<entry><id>urn:1</id><title>M 5.8</title><updated>2026-12-22T06:13:27Z</updated><link rel="alternate" href="https://x.org/1"/>
+<summary>near</summary><georss:point>38.91 43.7259</georss:point><georss:elev>-10000</georss:elev><category term="Past Week"/>
+<author><name>us</name></author></entry>
+</feed>"#;
+        let clean = r#"<feed xmlns="http://www.w3.org/2005/Atom" xmlns:georss="http://www.georss.org/georss"
+ xmlns:gml="http://www.opengis.net/gml" xmlns:geo="http://www.w3.org/2003/01/geo/wgs84_pos#" xmlns:dc="http://purl.org/dc/elements/1.1/">
+<title>Feed</title>
+<entry><title>Atom</title><link rel="alternate" href="https://x.org/a"/><summary>short</summary><updated>2026-12-22T06:13:27Z</updated>
+<id>urn:a</id><category term="Past Week"/><georss:where><gml:Point><gml:pos>38.91 43.7259</gml:pos></gml:Point></georss:where>
+<georss:elev/><georss:radius> </georss:radius></entry>
+<entry><title>W3C</title><content>long</content><published>2026-12-19T21:36:22Z</published><geo:lat>-33.9</geo:lat>
+<geo:long>151.2</geo:long></entry>
+<entry><title>Twice</title><dc:date>2026-12-19</dc:date><georss:point>-33.9 151.2</georss:point><geo:lat>-33.9</geo:lat>
+<geo:lon>151.2</geo:lon></entry>
+<entry><title>Holder</title><geo:Point><geo:lat>10</geo:lat><geo:long>20</geo:long></geo:Point></entry>
+<entry><title>Line</title><georss:line>45 -110 46 -111</georss:line></entry>
+<entry><title>Area</title><georss:polygon>45 -110 46 -110 46 -111 45 -110</georss:polygon></entry>
+<entry><title>Box</title><georss:box>42 -71 43 -69</georss:box></entry>
+</feed>"#;
+        let said = |file: &str, xml: &str| -> Vec<Vec<String>> {
+            let dropped = Some(crate::loss::LossCode::DroppedElement);
+            let layers = read(file, xml.as_bytes()).unwrap();
+            layers.iter().map(|(_, r)| r.messages.iter().filter(|m| m.loss == dropped).map(|m| m.as_str().to_string()).collect()).collect()
+        };
+        let text = |s: &str| Value::Text(s.into());
+        // Two `georss:elev` on one item are one item, and the item with no place is said as
+        // such, not also as left-out details.
+        let details = "q: GeoRSS details this reader doesn't keep were left out: elev on 2 items, creator on 1 item, \
+                       enclosure on 1 item";
+        assert_eq!(said("q.rss", lossy), [vec![details.to_string()], Vec::new()], "once, with the first layer");
+        let layers = read("q.rss", lossy.as_bytes()).unwrap();
+        let quake = &layers[0].0.features[0];
+        assert_eq!(quake.geometry, Some(Geometry::Point(Coord::new(43.7259, 38.91))));
+        assert_eq!(
+            quake.attrs,
+            [text("M 5.8"), text("https://x.org/1"), text("near"), text("Sat, 19 Dec 2026 21:36:22 GMT"), text("urn:1"), text("Past Week")]
+        );
+        // An Atom entry is an item too, as the notices beside this one call it.
+        assert_eq!(
+            said("usgs.atom", atom),
+            [["usgs: GeoRSS details this reader doesn't keep were left out: author on 1 item, elev on 1 item"]]
+        );
+        // Everything read and nothing else: no notice, and each spelling's value is kept.
+        let layers = read("c.atom", clean.as_bytes()).unwrap();
+        let notes: Vec<&str> = layers.iter().flat_map(|(_, r)| r.messages.texts()).collect();
+        assert!(notes.is_empty(), "{notes:?}");
+        let points = &layers[0].0;
+        assert_eq!(points.features.len(), 4);
+        assert_eq!(
+            points.features[0].attrs,
+            [text("Atom"), text("https://x.org/a"), text("short"), text("2026-12-22T06:13:27Z"), text("urn:a"), text("Past Week")]
+        );
+        assert_eq!(points.features[1].attrs[2], text("long"));
+        assert_eq!(points.features[1].attrs[3], text("2026-12-19T21:36:22Z"));
+        assert_eq!(points.features[2].attrs[3], text("2026-12-19"));
+    }
+
     #[test]
     fn junk_is_refused() {
         assert!(read("x.rss", b"<html></html>").is_err());
