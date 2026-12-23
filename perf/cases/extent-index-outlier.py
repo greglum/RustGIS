@@ -12,15 +12,15 @@ X0, Y0, W = -122.4, 47.5, 0.1
 
 
 def points(name, n, seed, stray, country=0):
-    """Writes `n` points, the last one at 0,0 when `stray` and the first `country` over a 10 degree
+    """Writes `n` points, the last `stray` at 0,0 and the first `country` over a 10 degree
     box around the city; returns the path (its stem is the layer's name)."""
     path = os.path.join(a.work, f"{name}.geojson")
     r = random.Random(seed)
     at = [[round(X0 + r.random() * W, 7), round(Y0 + r.random() * W, 7)] for _ in range(n)]
     for i in range(country):
         at[i] = [round(X0 - 5 + r.random() * 10, 7), round(Y0 - 5 + r.random() * 10, 7)]
-    if stray:
-        at[-1] = [0.0, 0.0]
+    for i in range(int(stray)):
+        at[-1 - i] = [0.0, 0.0]
     with open(path, "w") as f:
         json.dump({"type": "FeatureCollection", "features": [
             {"type": "Feature", "properties": {"id": i}, "geometry": {"type": "Point", "coordinates": c}}
@@ -67,15 +67,15 @@ def case(label, tool, first, second, params, threads=1, select=False):
 def near(n, m, stray_near, stray_input, threads=1):
     x = points("features", n, 1, stray_input)
     y = points("lookup", m, 2, stray_near)
-    where = "one near feature at 0,0" if stray_near else "one input at 0,0" if stray_input else "no stray"
+    where = f"{int(stray_near)} near feature(s) at 0,0" if stray_near else "one input at 0,0" if stray_input else "no stray"
     case(f"Near, {n:,} to {m:,}, {where}, {threads} thread(s)", "near", x, y, {"input": "features", "near": "lookup"}, threads)
 
 
 def near_country(n, share, features_share):
-    """The case the grid over the city could serve worse: features out in the country."""
+    """Features out in the country, looked up from the city or from the country."""
     x = points("features", n, 1, False, int(n * features_share))
     y = points("lookup", n, 2, False, int(n * share))
-    case(f"Near, {n:,} to {n:,}, {share:.1%} of the near layer and {features_share:.0%} of the input over 10 degrees",
+    case(f"Near, {n:,} to {n:,}, {int(n * share)} of the near layer and {features_share:.0%} of the input over 10 degrees",
          "near", x, y, {"input": "features", "near": "lookup"})
 
 
@@ -122,7 +122,15 @@ select(n, False, **METRES)
 select(n, False, "Intersects", squares)
 join(n, False)
 
-lib.header("A city and its country", "Not strays but a thin spread of features around the city: the grid is laid over the city here too.")
+lib.header("Controls: more than 64 features outside the city", "The grid stays the one over the whole layer, so nothing should change.")
 n = 2000 if Q else 20000
-near_country(n, 0.015, 0.015)
-near_country(n, 0.015, 1.0)
+near(n, n, 200, False)
+near_country(n, 200 / n, 200 / n)
+near_country(n, 200 / n, 1.0)
+
+lib.header("Up to 64 features outside the city", "These are kept out of the grid. The second row, every input out in the country, is the one that could be slower.")
+near_country(n, 60 / n, 60 / n)
+near_country(n, 60 / n, 1.0)
+
+lib.header("Control: a distance with Intersects", "This path has limits on bytes and checks, and keeps the grid over the whole layer.")
+select(2000 if Q else 5000, True, "Intersects", **METRES)

@@ -21,8 +21,8 @@ jobs:
       matrix:
         include:
           - { name: base, sha: 35209f5602671706b2d5354436813141d9ce60b0 }
-          - { name: near-lower-bound, sha: ba3676a77afc5d21a1f29f36c70d088335bda96e }
-          - { name: extent-index-outlier, sha: cde302f71692a6df465ad14dbd7e77c7ed7053b8 }
+          - { name: near-lower-bound, sha: fd1a34b39fdeea1b47ad6d83d80fea2185dbcf5c }
+          - { name: extent-index-outlier, sha: 30f662ebe82ee752d822e43079cfac0e32d9b7ec }
           - { name: summarize-lines-shares, sha: 8dd2ed14b94a39042d7aee88e22a5e347b424272 }
           - { name: text-compare-fold, sha: dd3a2b76ce75fcdc808b6bff9df7d240f96f9b4e }
           - { name: calc-preview-cache, sha: c6e87c016e736d9fc14b1d7ec1146b88c8c4ab58 }
