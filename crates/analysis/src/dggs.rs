@@ -1047,8 +1047,9 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
     };
     let g = Grid::new(system, res, inp);
     // Polygons left out for want of a usable outline, and holes for want of one: the area a
-    // hole left out would have kept out is covered.
-    let (mut skipped, mut holes) = (0usize, 0usize);
+    // hole left out would have kept out is covered. And the features with nothing to cover, and
+    // the points and lines with no usable position.
+    let (mut skipped, mut holes, mut shapeless, mut placeless) = (0usize, 0usize, 0usize, 0usize);
     let off = "is outside the globe's longitudes and latitudes (−180° to 180°, −90° to 90°)";
     let cells: Vec<u64> = if area == "World" {
         g.world(center)?
@@ -1067,7 +1068,7 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
                     return Err(control::Cancelled.into());
                 }
                 match ds.features.geometry(r) {
-                    Some(Geometry::Polygon(polys)) => {
+                    Some(Geometry::Polygon(polys)) if !polys.is_empty() => {
                         // A polygon whose outline isn't a ring is left out; so is a hole that isn't one.
                         for poly in polys {
                             if !poly.first().is_some_and(|r| usable(r)) {
@@ -1078,8 +1079,20 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
                             shapes.push(poly.iter().filter(|r| usable(r)).cloned().collect());
                         }
                     }
-                    Some(g) => extent = extent.union(&g.extent()),
-                    None => {}
+                    // A point's or a line's extent. With no vertex, like a polygon with no parts, it
+                    // has nothing to cover, as a feature with no geometry has. With vertices and
+                    // none of them a number, its place can't be read.
+                    Some(other) => {
+                        let e = other.extent();
+                        if !e.is_empty() {
+                            extent = extent.union(&e);
+                        } else if other.coord_count() == 0 {
+                            shapeless += 1;
+                        } else {
+                            placeless += 1;
+                        }
+                    }
+                    None => shapeless += 1,
                 }
             }
             if !extent.is_empty() {
@@ -1148,12 +1161,8 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
         ),
         s => format!("{} grid: {n} cells at resolution {res}, {:.6} km² each on average", s.name(), total / n.max(1) as f64),
     };
-    if skipped > 0 {
-        msg.push_str(&format!("; {}", left_out(skipped, "polygon part", "outline")));
-    }
-    if holes > 0 {
-        msg.push_str(&format!("; {}, so the area inside is covered too", left_out(holes, "hole", "outline")));
-    }
+    // The area a plane doesn't reach is still said here, with no code: no loss code's meaning
+    // is true of an area a grid of polygons leaves out.
     if let Some(sides) = g.cut_sides() {
         msg.push_str(&format!(
             "; the area beyond {:.2}° {sides}, which {} doesn't reach, was left out",
@@ -1161,10 +1170,28 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
             g.plane.name()
         ));
     }
-    if undrawn > 0 {
-        msg.push_str(&format!("; {}", undrawable(undrawn, &g)));
+    // One notice for each code: the polygon parts, the points and lines with no usable position
+    // and the cells, each left out whole, and the holes left out of a polygon that's covered.
+    let said = |notes: &[String]| format!("Generate Tessellation: {}", notes.join("; "));
+    let skipped_note = (skipped > 0).then(|| left_out(skipped, "polygon part", "outline"));
+    let placeless_note = (placeless > 0).then(|| left_out(placeless, "feature", "position"));
+    let undrawn_note = (undrawn > 0).then(|| undrawable(undrawn, &g));
+    let whole: Vec<String> = skipped_note.into_iter().chain(placeless_note).chain(undrawn_note).collect();
+    let mut losses = Vec::new();
+    if !whole.is_empty() {
+        losses.push(LossMessage { code: LossCode::DroppedGeometry, text: said(&whole) });
     }
-    Ok(ToolResult { findings: None, losses: Vec::new(), output: Output::Layer(out), messages: vec![msg] })
+    if holes > 0 {
+        let note = format!("{}, so the area inside is covered too", left_out(holes, "hole", "outline"));
+        losses.push(LossMessage { code: LossCode::DroppedRing, text: said(&[note]) });
+    }
+    // A feature with nothing to cover changes no cell, so its notice is plain: the grid is the
+    // one the layer's other features give.
+    let mut messages = vec![msg];
+    if shapeless > 0 {
+        messages.push(said(&[format!("{shapeless} feature(s) left out, covering nothing: no geometry or an empty one")]));
+    }
+    Ok(ToolResult { findings: None, losses, output: Output::Layer(out), messages })
 }
 
 /// The Aggregate Points to Grid tool (`a5Aggregate`): [`aggregate_in`] the system the `system`
