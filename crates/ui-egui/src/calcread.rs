@@ -32,7 +32,7 @@ impl Reading {
     /// an area that is one pass over the layer, without Cancel, as the frame says whether it reads.
     pub(crate) fn of(&mut self, text: &str, ds: &Dataset) -> Result<&CheckedCalculation, String> {
         let grids = grid_generation();
-        let kept = match self.kept.take().filter(|k| k.grids == grids && k.key.is(text, &ds.name, ds)) {
+        let kept = match self.kept.take().filter(|k| k.grids != grids && k.key.is(text, &ds.name, ds)) {
             Some(kept) => kept,
             None => {
                 #[cfg(test)]
