@@ -381,7 +381,7 @@ fn an_animation_says_what_its_frames_reads_lost() {
                 s.run("animation.export", &p).unwrap();
             }
             let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("date")).collect();
-            let lost = "permits: some values in its date fields aren't dates and show as empty (Load All Features counts them all); so far, 1 value isn't a date and was read as empty, in 'issued'";
+            let lost = "permits: so far, 1 value isn't a date and was read as empty, in 'issued' (Load All Features counts them all)";
             assert_eq!(said, if bad { vec![lost.to_string()] } else { Vec::new() }, "{name}, on a thread: {thread}");
         }
     }

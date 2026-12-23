@@ -1714,16 +1714,50 @@ fn a_streamed_shapefile_says_dates_it_could_not_read_once() {
         s.notice_landed_rasters();
     }
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("date")).collect();
-    assert_eq!(
-        said,
-        [
-            "permits: some values in its date fields aren't dates and show as empty (Load All Features counts them all); so far, 1 value isn't a date and was read as empty, in 'issued'"
-        ]
-    );
+    assert_eq!(said, ["permits: so far, 1 value isn't a date and was read as empty, in 'issued' (Load All Features counts them all)"]);
     // Converting a field is refused while the layer is read in place, as every edit is.
     s.run("edit.addField", &json!({"layer": "permits", "name": "note", "type": "text"})).unwrap_err();
     let err = s.run("edit.convertField", &json!({"layer": "permits", "field": "issued", "type": "datetime"})).unwrap_err();
     assert!(err.contains("Load All Features"), "{err}");
+}
+
+/// A Shapefile read in place says a number its view reads couldn't read as a number: its notice
+/// names no date field, as the layer has none (#5552).
+#[test]
+fn a_streamed_shapefile_says_numbers_it_could_not_read_as_numbers() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-streamed-numbers-{}-{nanos}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let mut ds = Dataset::new("parcels", GeometryType::Point, vec![Field::new("ha", FieldType::Double)]);
+    for (i, ha) in [12.5, 1234.5].into_iter().enumerate() {
+        ds.push(Some(Geometry::Point(rustgis_geom::Coord::new(i as f64, 1.0))), vec![V::Float(ha)]);
+    }
+    let shp = dir.0.join("parcels.shp");
+    rustgis_data::io::write_path(&ds, &shp).unwrap();
+    // A decimal comma, as some programs write one: `1234,5` isn't a number.
+    let dbf = shp.with_extension("dbf");
+    let mut table = std::fs::read(&dbf).unwrap();
+    let at = table.windows(6).position(|w| w == b"1234.5").unwrap();
+    table[at + 4] = b',';
+    std::fs::write(&dbf, table).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    rustgis_data::source::shp::use_temporary_index_dir();
+    let mut s = new_session(Project::default());
+    s.run("layer.addData", &json!({"path": shp.display().to_string(), "stream": true})).unwrap();
+    let mark = s.notice_mark();
+    for _ in 0..2 {
+        s.map_mut().sync_sources(&rustgis_geom::Extent::new(-180.0, -90.0, 180.0, 90.0), 1000.0, true);
+        s.notice_landed_rasters();
+    }
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("'ha'")).collect();
+    assert_eq!(said, ["parcels: so far, 1 value isn't a number and was read as empty, in 'ha' (Load All Features counts them all)"]);
 }
 
 /// A Shapefile read in place says, once, the text values `<Null>` its view reads took for empty,
