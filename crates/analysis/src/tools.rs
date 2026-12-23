@@ -7454,7 +7454,7 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
             &picked,
             PARALLEL_FEATURES,
             || (),
-            |_, _, &g| Ok::<_, String>(Located { row: 0, ext: g.extent(), geo: to_geo(g), geom: g }),
+            |_, _, &g| Ok::<_, String>(Located { row: 0, ext: g.extent(), finite: g.is_finite(), geo: to_geo(g), geom: g }),
         )?;
         let index = ExtentIndex::new(selectors.iter().map(|s| s.ext));
         let at_poles = if matches!(rel, JoinMatch::Intersects | JoinMatch::CentreIn) {
@@ -12062,16 +12062,28 @@ impl ExtentIndex {
     }
 }
 
-/// A feature to join or measure to: its row in its layer, its extent, and its geometry in the
-/// analysis plane (`geo`) and in lon/lat (`geom`).
+/// A feature to join or measure to: its row in its layer, its extent, whether every coordinate is
+/// a number (so its extent holds them all), and its geometry in the analysis plane (`geo`) and in
+/// lon/lat (`geom`).
 struct Located<'a> {
     row: usize,
     ext: Extent,
+    finite: bool,
     geo: geo::Geometry<f64>,
     geom: &'a Geometry,
 }
 
-/// How many features [`Nearby::any_within`] measures between looks at Cancel.
+impl Located<'_> {
+    /// Whether this feature may lie within `metres` of a target with the extent `t_ext`: `false`
+    /// only when it is farther. `t_finite` is the target's [`Located::finite`]: a vertex its extent
+    /// leaves out can still meet a feature in the analysis plane.
+    fn may_be_within(&self, t_ext: &Extent, t_finite: bool, metres: f64) -> bool {
+        crate::join::may_be_within(t_ext, &self.ext, metres)
+            && !(t_finite && self.finite && crate::join::farther_than(t_ext, &self.ext, metres))
+    }
+}
+
+/// How many features [`Nearby::any_within`] goes through between looks at Cancel.
 const ANY_WITHIN_CHECK_EVERY: usize = 4096;
 
 /// Features to measure ground distances to (Spatial Join's join features, Near's near features),
@@ -12094,16 +12106,18 @@ impl Nearby<'_, '_> {
             .saturating_add(self.index.references.max(self.feats.len()).saturating_mul(std::mem::size_of::<usize>()).saturating_mul(2))
     }
 
-    /// The features within `reach` meters of a target (`t`, with its extent, and its geometry in
-    /// the analysis plane), in order, with their distances. With `nearest`, only the nearest is
-    /// wanted: a feature that can't be as near as the nearest so far isn't measured, so some
-    /// farther ones may be missing. The feature in row `exclude` is left out (the target itself,
-    /// when both are one layer). `measured` keeps each feature's distance, once per target.
+    /// The features within `reach` meters of a target (`t`, with its extent, its geometry in the
+    /// analysis plane, and whether it is [`Located::finite`]), in order, with their distances. With
+    /// `nearest`, only the nearest is wanted: a feature that can't be as near as the nearest so far
+    /// isn't measured, so some farther ones may be missing. The feature in row `exclude` is left
+    /// out (the target itself, when both are one layer). `measured` keeps each feature's distance,
+    /// once per target.
     fn within(
         &self,
         t: &Geometry,
         t_ext: &Extent,
         t_geo: &geo::Geometry<f64>,
+        t_finite: bool,
         reach: f64,
         nearest: bool,
         exclude: Option<usize>,
@@ -12117,7 +12131,7 @@ impl Nearby<'_, '_> {
         let mut bound = reach;
         for idx in looked {
             let Some(j) = self.feats.get(idx).filter(|j| Some(j.row) != exclude) else { continue };
-            if !crate::join::may_be_within(t_ext, &j.ext, bound) {
+            if !j.may_be_within(t_ext, t_finite, bound) {
                 continue;
             }
             let d = *measured.entry(idx).or_insert_with(|| ground_distance(t, t_geo, j.geom, &j.geo));
@@ -12134,30 +12148,28 @@ impl Nearby<'_, '_> {
     /// Every feature within `reach` metres of a target, nearest first; equal distances keep the
     /// features' order.
     fn all_within(&self, t: &Geometry, t_ext: &Extent, t_geo: &geo::Geometry<f64>, reach: f64) -> Vec<(usize, f64)> {
-        let mut near = self.within(t, t_ext, t_geo, reach, false, None, &mut std::collections::HashMap::new());
+        let mut near = self.within(t, t_ext, t_geo, t.is_finite(), reach, false, None, &mut std::collections::HashMap::new());
         near.sort_by(|a, b| a.1.total_cmp(&b.1));
         near
     }
 
     /// Whether any feature lies within `reach` metres of a target, stopping at the first match.
-    /// Cancel is looked at every [`ANY_WITHIN_CHECK_EVERY`] features measured, as many may be
-    /// near enough to look at and none near enough to match.
+    /// Cancel is looked at every [`ANY_WITHIN_CHECK_EVERY`] features the index gives, measured or
+    /// not, as many may be near enough to look at and none near enough to match.
     fn any_within(&self, t: &Geometry, t_ext: &Extent, t_geo: &geo::Geometry<f64>, reach: f64) -> Result<bool, String> {
-        let mut measured = 0usize;
+        let finite = t.is_finite();
+        let mut tried = 0usize;
         let mut stopped = None;
         let test = |idx: usize| {
-            let Some(j) = self.feats.get(idx) else { return false };
-            if !crate::join::may_be_within(t_ext, &j.ext, reach) {
-                return false;
-            }
-            measured += 1;
-            if measured.is_multiple_of(ANY_WITHIN_CHECK_EVERY)
+            tried += 1;
+            if tried.is_multiple_of(ANY_WITHIN_CHECK_EVERY)
                 && let Err(e) = crate::control::check()
             {
                 // Ends the search; the error, not this answer, is what is returned.
                 stopped = Some(e);
                 return true;
             }
+            let Some(j) = self.feats.get(idx).filter(|j| j.may_be_within(t_ext, finite, reach)) else { return false };
             ground_distance(t, t_geo, j.geom, &j.geo).is_some_and(|d| d <= reach * (1.0 + 1e-9) + 1e-6)
         };
         let hit = match crate::join::search_box(t_ext, reach) {
@@ -12185,7 +12197,7 @@ impl Nearby<'_, '_> {
         limit: Option<f64>,
         exclude: Option<usize>,
     ) -> Option<(usize, f64)> {
-        let mut measured = std::collections::HashMap::new();
+        let (mut measured, finite) = (std::collections::HashMap::new(), t.is_finite());
         // A cell is degrees in longitude/latitude, the system's unit in a projected system's own
         // plane.
         let mut reach = match self.index.cell_size() {
@@ -12201,9 +12213,9 @@ impl Nearby<'_, '_> {
             // A search reaching a pole or across the antimeridian looks at every feature anyway, as
             // does one holding them all: it measures them out to the limit.
             if crate::join::search_box(t_ext, r).is_none_or(|b| self.index.covered_by(&b)) {
-                break self.within(t, t_ext, t_geo, limit.unwrap_or(f64::INFINITY), true, exclude, &mut measured);
+                break self.within(t, t_ext, t_geo, finite, limit.unwrap_or(f64::INFINITY), true, exclude, &mut measured);
             }
-            let found = self.within(t, t_ext, t_geo, r, true, exclude, &mut measured);
+            let found = self.within(t, t_ext, t_geo, finite, r, true, exclude, &mut measured);
             if !found.is_empty() || limit.is_some_and(|l| r >= l) {
                 break found;
             }
@@ -12318,7 +12330,7 @@ fn near_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRes
         .into_iter()
         .filter_map(|row| {
             let g = near_ds.features.geometry(row)?;
-            Some(Located { row, ext: g.extent(), geo: to_geo(g), geom: g })
+            Some(Located { row, ext: g.extent(), finite: g.is_finite(), geo: to_geo(g), geom: g })
         })
         .collect();
     let index = ExtentIndex::new(feats.iter().map(|f| f.ext));
@@ -12522,7 +12534,7 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         |_, _, &jr| {
             let located = join.features.geometry(jr).map(|g| {
                 let geo = if mode == JoinMatch::LargestOverlap { oriented(g) } else { to_geo(g) };
-                Located { row: jr, ext: g.extent(), geo, geom: g }
+                Located { row: jr, ext: g.extent(), finite: g.is_finite(), geo, geom: g }
             });
             Ok::<_, String>(located)
         },
@@ -22415,11 +22427,12 @@ mod tests {
     fn nearby_scratch_covers_coincident_distance_results() {
         let point = Geometry::Point(Coord::new(0.0, 0.0));
         let geo = to_geo(&point);
-        let feats: Vec<_> = (0..4097).map(|row| Located { row, ext: point.extent(), geo: geo.clone(), geom: &point }).collect();
+        let feats: Vec<_> =
+            (0..4097).map(|row| Located { row, ext: point.extent(), finite: true, geo: geo.clone(), geom: &point }).collect();
         let index = ExtentIndex::new(feats.iter().map(|f| f.ext));
         let nearby = Nearby { feats: &feats, index: &index };
         let mut measured = HashMap::new();
-        let near = nearby.within(&point, &point.extent(), &geo, 1.0, false, None, &mut measured);
+        let near = nearby.within(&point, &point.extent(), &geo, true, 1.0, false, None, &mut measured);
         assert_eq!(near.len(), feats.len());
         assert!(near.capacity() > near.len(), "exercise distance-vector growth");
         assert_eq!(measured.len(), feats.len());
@@ -22427,6 +22440,27 @@ mod tests {
         let distances = (near.capacity() + near.len()) * std::mem::size_of::<(usize, f64)>();
         let candidates = index.references.max(feats.len()) * std::mem::size_of::<usize>();
         assert!(nearby.scratch_bytes() >= table + distances + candidates);
+    }
+
+    /// A search for the nearest measures no feature of a town whose gaps north and east are each
+    /// less than the distance found, but which together put it farther off.
+    #[test]
+    fn a_town_off_on_the_diagonal_is_not_measured() {
+        let target = Geometry::Point(Coord::new(7.0, 47.0));
+        // One shop 0.1° east (7.6 km), then a town 0.06° north (6.7 km) and 0.09° east (6.8 km).
+        let mut shops = vec![Geometry::Point(Coord::new(7.1, 47.0))];
+        shops.extend((0..500).map(|i| Geometry::Point(Coord::new(7.09 + f64::from(i % 25) * 1e-5, 47.06 + f64::from(i / 25) * 1e-5))));
+        let feats: Vec<_> = shops
+            .iter()
+            .enumerate()
+            .map(|(row, geom)| Located { row, ext: geom.extent(), finite: true, geo: to_geo(geom), geom })
+            .collect();
+        let index = ExtentIndex::new(feats.iter().map(|f| f.ext));
+        let nearby = Nearby { feats: &feats, index: &index };
+        let mut measured = HashMap::new();
+        let near = nearby.within(&target, &target.extent(), &to_geo(&target), true, 50_000.0, true, None, &mut measured);
+        assert_eq!(near.first().map(|(i, _)| *i), Some(0));
+        assert_eq!(measured.len(), 1);
     }
 
     /// Dense joins shrink even a single worker's batch. Actual pushed match vectors from the
@@ -24113,8 +24147,11 @@ mod tests {
                 let town = towns[i % towns.len()];
                 geoms.push(if i % 10 == 9 { geoms[i - 6].clone() } else { shape(i, beside(town.x, town.y, 0.01)) });
             }
-            let feats: Vec<Located<'_>> =
-                geoms.iter().enumerate().map(|(row, geom)| Located { row, ext: geom.extent(), geo: to_geo(geom), geom }).collect();
+            let feats: Vec<Located<'_>> = geoms
+                .iter()
+                .enumerate()
+                .map(|(row, geom)| Located { row, ext: geom.extent(), finite: true, geo: to_geo(geom), geom })
+                .collect();
             let index = ExtentIndex::new(feats.iter().map(|f| f.ext));
             let nearby = Nearby { feats: &feats, index: &index };
             let bits = |found: &[(usize, f64)]| found.iter().map(|(i, d)| (*i, d.to_bits())).collect::<Vec<_>>();
@@ -24157,8 +24194,11 @@ mod tests {
         ] {
             let t = Geometry::Point(Coord::new(at.0, at.1));
             let (ext, geo) = (t.extent(), to_geo(&t));
-            let feats: Vec<_> =
-                geoms.iter().enumerate().map(|(row, geom)| Located { row, ext: geom.extent(), geo: to_geo(geom), geom }).collect();
+            let feats: Vec<_> = geoms
+                .iter()
+                .enumerate()
+                .map(|(row, geom)| Located { row, ext: geom.extent(), finite: geom.is_finite(), geo: to_geo(geom), geom })
+                .collect();
             let index = ExtentIndex::new(feats.iter().map(|f| f.ext));
             let nearby = Nearby { feats: &feats, index: &index };
             let mut all: Vec<(usize, f64)> =
@@ -24176,8 +24216,9 @@ mod tests {
     #[test]
     fn a_search_that_finds_nothing_looks_at_cancel() {
         let (target, off) = (Geometry::Point(Coord::new(0.0, 0.0)), Geometry::Point(Coord::new(0.008, 0.008)));
-        let feats: Vec<_> =
-            (0..ANY_WITHIN_CHECK_EVERY).map(|row| Located { row, ext: off.extent(), geo: to_geo(&off), geom: &off }).collect();
+        let feats: Vec<_> = (0..ANY_WITHIN_CHECK_EVERY)
+            .map(|row| Located { row, ext: off.extent(), finite: true, geo: to_geo(&off), geom: &off })
+            .collect();
         let index = ExtentIndex::new(feats.iter().map(|f| f.ext));
         let nearby = Nearby { feats: &feats, index: &index };
         let control = crate::control::Control::cancelled_at_look(1);
