@@ -240,7 +240,7 @@ pub fn farther_than(a: &Extent, b: &Extent, metres: f64) -> bool {
     }
     let both = a.union(b);
     if both.width().max(both.height()) > JUDGED_BOX_DEG
-        || both.min_x < -180.0
+        || both.min_x > -180.0
         || both.max_x > 180.0
         || both.min_y < -JUDGED_LAT_DEG
         || both.max_y > JUDGED_LAT_DEG
