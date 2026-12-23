@@ -220,18 +220,19 @@ pub struct SourceLayer {
     /// on shares: set by the first to say them.
     #[serde(skip)]
     conversion_notes_said: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// Values in date fields a view read found weren't dates ([`Batch::unread_dates`]), until
-    /// said by [`SourceLayer::take_unread_dates`]; once said, later reads aren't counted again.
-    /// Kept for each window read ([`Tally`]): a window read again replaces its counts.
+    /// Values a view read couldn't read ([`Batch::unread_dates`]: a date, a yes/no value or a
+    /// number that isn't one), until said by [`SourceLayer::take_unread_dates`]; a kind once said
+    /// isn't said again. Kept for each window read ([`Tally`]): a window read again replaces its counts.
     #[serde(skip)]
     unread_dates: Tally,
-    /// Date-times a view read rounded to the microsecond ([`Batch::rounded_dates`]), likewise.
+    /// Values a view read rounded ([`Batch::rounded_dates`]), likewise.
     #[serde(skip)]
     rounded_dates: Tally,
+    /// The kinds of value already said, of those a view read couldn't read and of those it rounded.
     #[serde(skip)]
-    unread_dates_said: bool,
+    unread_dates_said: Vec<rustgis_data::source::CountedKind>,
     #[serde(skip)]
-    rounded_dates_said: bool,
+    rounded_dates_said: Vec<rustgis_data::source::CountedKind>,
     /// Text values `<Null>` a view read read as null ([`Batch::null_text`]), likewise.
     #[serde(skip)]
     null_text: Tally,
@@ -1636,38 +1637,35 @@ impl SourceLayer {
     pub fn unavailable_areas(&self, features: &rustgis_data::Features) -> Option<AmbiguousAreas> {
         self.area_features.as_ref().filter(|key| Weak::ptr_eq(key, &features.allocation_key())).map(|_| self.area_counts)
     }
-    /// Keeps what view reads found of values in date fields that weren't dates, until
-    /// [`SourceLayer::take_unread_dates`] says it. Once said, later reads aren't counted: they
-    /// read the same features again, and the notice says Load All Features counts them all.
-    /// Each kind is counted until its own notice is said, so saying one doesn't silence the other.
+    /// Keeps what view reads found of values they couldn't read or rounded, until
+    /// [`SourceLayer::take_unread_dates`] says it. A kind of value once said isn't said again: later
+    /// reads read the same features again, and the notice says Load All Features counts them all.
+    /// Saying one kind doesn't silence another.
     /// `window` is what the batch was read for ([`WindowKey`]: its extent, and its box in map
     /// units): reading it again replaces its counts, so the same rows aren't counted twice. Two different windows that overlap still count the rows
     /// they share twice; the notice says "so far" and Load All Features counts them all.
     pub fn saw_unread_dates(&mut self, window: impl Into<WindowKey>, unread: &[usize], rounded: &[usize]) {
         let window = window.into();
-        if !self.unread_dates_said {
-            self.unread_dates.saw(window, unread);
-        }
-        if !self.rounded_dates_said {
-            self.rounded_dates.saw(window, rounded);
-        }
+        self.unread_dates.saw(window, unread);
+        self.rounded_dates.saw(window, rounded);
     }
 
-    /// What view reads found of values in date fields that weren't dates
-    /// ([`rustgis_data::source::unread_dates_note`]) and of date-times rounded to the microsecond
-    /// ([`rustgis_data::source::rounded_dates_note`]), once for the source.
+    /// What view reads found of values they couldn't read
+    /// ([`rustgis_data::source::unread_dates_note`]) and of values they rounded
+    /// ([`rustgis_data::source::rounded_dates_note`]), each kind of value
+    /// ([`rustgis_data::source::CountedKind`]) once for the source: a number said doesn't keep a
+    /// date found by a later read from being said (#5552).
     pub fn take_unread_dates(&mut self) -> (Option<rustgis_data::loss::Note>, Option<rustgis_data::loss::Note>) {
-        let Some(fields) = self.info().map(|i| i.fields.clone()) else { return (None, None) };
-        let (unread, rounded) = (std::mem::take(&mut self.unread_dates).total(), std::mem::take(&mut self.rounded_dates).total());
-        if unread.is_none() && rounded.is_none() {
+        // Checked first: this runs every frame for each layer with a source, and most have nothing pending.
+        if self.unread_dates.is_empty() && self.rounded_dates.is_empty() {
             return (None, None);
         }
-        self.unread_dates_said |= unread.is_some();
-        self.rounded_dates_said |= rounded.is_some();
-        (
-            unread.and_then(|c| rustgis_data::source::unread_dates_note(&fields, &c)),
-            rounded.and_then(|c| rustgis_data::source::rounded_dates_note(&fields, &c)),
-        )
+        let Some(fields) = self.info().map(|i| i.fields.clone()) else { return (None, None) };
+        let unread = std::mem::take(&mut self.unread_dates).total().unwrap_or_default();
+        let rounded = std::mem::take(&mut self.rounded_dates).total().unwrap_or_default();
+        let unread = rustgis_data::source::counts_unsaid(&fields, unread, &mut self.unread_dates_said);
+        let rounded = rustgis_data::source::counts_unsaid(&fields, rounded, &mut self.rounded_dates_said);
+        (rustgis_data::source::unread_dates_note(&fields, &unread), rustgis_data::source::rounded_dates_note(&fields, &rounded))
     }
 
     /// Keeps what view reads found of text values `<Null>` read as null, until
@@ -3321,8 +3319,8 @@ impl SourceLayer {
         // A new opening may hold other values: what was said of the last one doesn't hold.
         self.unread_dates = Tally::default();
         self.rounded_dates = Tally::default();
-        self.unread_dates_said = false;
-        self.rounded_dates_said = false;
+        self.unread_dates_said.clear();
+        self.rounded_dates_said.clear();
         self.null_text = Tally::default();
         self.null_text_said = false;
         self.not_utf8 = Tally::default();
@@ -3522,13 +3520,9 @@ impl SourceLayer {
         if !self.same_opening(copy) {
             return false;
         }
-        let (unread, rounded) = (std::mem::take(&mut copy.unread_dates), std::mem::take(&mut copy.rounded_dates));
-        if !self.unread_dates_said {
-            self.unread_dates.take_in(unread);
-        }
-        if !self.rounded_dates_said {
-            self.rounded_dates.take_in(rounded);
-        }
+        // Of every kind: [`SourceLayer::take_unread_dates`] leaves out the kinds said already.
+        self.unread_dates.take_in(std::mem::take(&mut copy.unread_dates));
+        self.rounded_dates.take_in(std::mem::take(&mut copy.rounded_dates));
         let null_text = std::mem::take(&mut copy.null_text);
         if !self.null_text_said {
             self.null_text.take_in(null_text);
