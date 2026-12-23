@@ -14646,6 +14646,85 @@ fn simulate_notifies_when_polygons_have_unusable_extents_and_not_when_clean() {
     assert!(clean_notices.is_empty(), "clean simulate must emit no notice: {clean_notices:?}");
 }
 
+/// Runs `analysis.simulate` on a new layer of `polygons`, each with its number in the field `n` (no
+/// corners: a row without geometry): the points made, and each notice with its loss.
+fn simulate_in(polygons: &[(&[(f64, f64)], i64)], mut params: Value) -> (u64, Vec<(String, Option<rustgis_data::loss::LossCode>)>) {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+
+    let mut ds = Dataset::new("areas", GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+    for (ring, n) in polygons {
+        let ring: Vec<_> = ring.iter().map(|&(x, y)| rustgis_geom::Coord::new(x, y)).collect();
+        ds.push((!ring.is_empty()).then(|| Geometry::Polygon(vec![vec![ring]])), vec![Attr::Int(*n)]);
+    }
+    let mut s = world();
+    params["layer"] = json!(rustgis_engine::cmd::layer::add_dataset(&mut s, ds));
+    params["name"] = json!("dots");
+    let mark = s.notice_mark();
+    let points = s.run("analysis.simulate", &params).unwrap()["points"].as_u64().unwrap();
+    (points, s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect())
+}
+
+const SIMULATE_SQUARE: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)];
+/// About a thousandth of its extent, so 200 tries a point aren't enough.
+const SIMULATE_STRIP: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 1.0), (1.001, 1.0), (0.001, 0.0), (0.0, 0.0)];
+
+/// `analysis.simulate` reports polygons whose random tries ran out as a loss, with the points made,
+/// leaves a polygon it can't use to that polygon's own notice, and says nothing when every polygon
+/// got its points.
+#[test]
+fn simulate_says_when_the_random_tries_run_out() {
+    use rustgis_data::loss::LossCode;
+
+    let flat: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 0.0), (0.0, 0.0)];
+    let (points, said) = simulate_in(&[(SIMULATE_STRIP, 0), (SIMULATE_SQUARE, 0), (flat, 0)], json!({"count": 1000}));
+    let made = points - 1000;
+    assert!(made > 0 && made < 1000, "{made}");
+    let unusable =
+        "dots: 1 polygon(s) of areas have no geometry, or an empty, zero-area or non-finite extent, so no points are simulated in them";
+    let short = format!(
+        "dots: the random tries ran out for 1 polygon(s) of areas, with {made} of 1000 points made: polygons that fill little of their extent use them up fastest"
+    );
+    assert_eq!(said, [(unusable.to_string(), Some(LossCode::DroppedFeature)), (short, Some(LossCode::DroppedOverLimit))]);
+
+    assert_eq!(simulate_in(&[(SIMULATE_SQUARE, 0)], json!({"count": 1000})), (1000, vec![]));
+}
+
+/// A `count` above the most points a polygon takes is a capped parameter, said plainly with the
+/// number given; counts above it read from a field are a loss.
+#[test]
+fn simulate_says_when_polygons_are_held_to_the_point_limit() {
+    use rustgis_data::loss::LossCode;
+
+    for (count, asked) in [(json!(100_001), "100001"), (json!(1e20), "100000000000000000000")] {
+        let text = format!("Simulation: count {asked} is above the most points a polygon takes (100000): using 100000");
+        assert_eq!(simulate_in(&[(SIMULATE_SQUARE, 0)], json!({"count": count})), (100_000, vec![(text, None)]));
+    }
+
+    let polygons = [(SIMULATE_SQUARE, 100_001), (SIMULATE_STRIP, 1000), (SIMULATE_SQUARE, 5), (SIMULATE_SQUARE, 0)];
+    let (points, said) = simulate_in(&polygons, json!({"field": "n"}));
+    let made = points - 100_005;
+    let held =
+        "dots: 1 polygon(s) of areas have a count from the field above the most points a polygon takes (100000): each gets at most 100000";
+    let short = format!(
+        "dots: the random tries ran out for 1 polygon(s) of areas, with {made} of 1000 points made: polygons that fill little of their extent use them up fastest"
+    );
+    assert_eq!(said, [(held.to_string(), Some(LossCode::DroppedOverLimit)), (short, Some(LossCode::DroppedOverLimit))]);
+
+    assert_eq!(simulate_in(&polygons[2..], json!({"field": "n"})), (5, vec![]));
+}
+
+/// `analysis.simulate` counts the rows without geometry that points were asked for in.
+#[test]
+fn simulate_says_when_a_row_has_no_geometry() {
+    for (params, rows) in [(json!({"count": 5}), 2), (json!({"field": "n"}), 1)] {
+        let text = format!(
+            "dots: {rows} polygon(s) of areas have no geometry, or an empty, zero-area or non-finite extent, so no points are simulated in them"
+        );
+        let said = vec![(text, Some(rustgis_data::loss::LossCode::DroppedFeature))];
+        assert_eq!(simulate_in(&[(SIMULATE_SQUARE, 5), (&[], 3), (&[], 0)], params), (5, said));
+    }
+}
+
 /// `profile.alongLine` reports a non-finite coordinate directly instead of "the line doesn't cross
 /// the raster".
 #[test]
