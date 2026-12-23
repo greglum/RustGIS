@@ -9069,7 +9069,8 @@ struct SummarizeZone {
 /// One feature's matches against zones, produced by a worker thread in [`count_points_with_limit`].
 struct FeatureSummaryMatch {
     /// `(zone_index_in_zones, ground_measure_m_or_nan, share)` for each zone this feature meets;
-    /// a line's share is 0 where the run has no weighted SUM to use it.
+    /// a line's share isn't measured where the run has no weighted SUM to use it (0, or 1 for a
+    /// line taken whole).
     met: Vec<(usize, f64, f64)>,
     /// True when this feature had no valid geometry of the summary layer's kind and was left out.
     left_out: bool,
@@ -9912,7 +9913,8 @@ fn path_length(g: &Geometry, step: f64, to_lonlat: &rustgis_data::raster::Reproj
 /// Whether [`path_length`] gives the line `g` a length, for a run that needs no more than that. In
 /// longitude/latitude the first step with a length settles it: between vertices that have a place,
 /// every step has one ([`crate::convert::from_plane`] stays within ±90°). In a projected system any
-/// step may have none, so the whole path is measured.
+/// step may have none, so the whole path is measured. In longitude/latitude `g`'s vertices must
+/// have a place, as [`to_lonlat_checked`] gives them: the caller has measured it on the ground.
 fn path_has_length(g: &Geometry, step: f64, to_lonlat: &rustgis_data::raster::Reprojection) -> Result<bool, String> {
     if !to_lonlat.is_identity() {
         return Ok(path_length(g, step, to_lonlat)?.is_some());
@@ -10076,7 +10078,7 @@ fn summarize_polygon_feature(
 
 /// Clips one line summary feature against all candidate zones, returning `(zone_idx, ground_length_m, share)`.
 /// The shares, which take hundreds of geodesics a line, are measured only with `shares`: a weighted
-/// SUM alone uses them. Each is 0 without it.
+/// SUM alone uses them. Without it none is measured: each is 0, or 1 for a line taken whole.
 fn summarize_line_feature(
     pts: &Dataset,
     r: usize,
@@ -21025,6 +21027,7 @@ mod tests {
             assert_eq!(without_statistics(crate::run("countPoints", &lonlat, p).unwrap()), expected, "{p}");
             let four = |p| without_statistics(count_points_on(&lonlat, p, Some(4)).unwrap());
             assert_eq!(four(p), four(&shared), "4 threads: {p}");
+            assert_eq!(four(&shared), expected, "4 threads against one: {p}");
         }
 
         let (x, y) = (500_000.0, 4_500_000.0);
