@@ -6044,6 +6044,10 @@ mod tests {
         h.state_mut().session.map_mut().layer_mut(id).unwrap().dataset.held_in = rustgis_engine::data::raster::Crs::WebMercator;
         h.run_steps(3);
         assert_eq!(h.state().dialogs.calculation.reads, 4, "another coordinate system");
+        // A datum grid that arrives can change where places convert to.
+        rustgis_engine::data::raster::crs::grids_changed();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.calculation.reads, 5, "a datum grid arriving");
     }
 
     /// A refused row's value is followed by what refuses it, after what writing it loses.

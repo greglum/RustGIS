@@ -2979,7 +2979,8 @@ pub struct CheckedCalculation(Calculation);
 
 /// Reads `expr` as Calculate Field does. One with an area looks at every geometry of `ds` (without
 /// Cancel), and is refused when one's can't be measured: what it gives holds while `ds` has the
-/// same fields, rows and coordinate system.
+/// same fields, rows and coordinate system, and no datum grid has arrived since
+/// (`rustgis_data::raster::crs::grid_generation`).
 pub fn read_calculation(expr: &str, ds: &rustgis_data::Dataset) -> Result<CheckedCalculation, String> {
     Calculation::parse(expr, ds).map(CheckedCalculation)
 }

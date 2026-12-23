@@ -29,7 +29,9 @@ struct Kept {
 impl Reading {
     /// `text` read against `ds`, or why it doesn't read. Read again, on the frame's thread, when
     /// the text, the rows or the fields changed, or what the layer is held in. For an expression with
-    /// an area that is one pass over the layer, without Cancel, as the frame says whether it reads.
+    /// an area that is one pass over the layer, without Cancel. It stays on the frame's thread
+    /// because the frame it is read in says whether the text reads, as it did when every frame
+    /// read it.
     pub(crate) fn of(&mut self, text: &str, ds: &Dataset) -> Result<&CheckedCalculation, String> {
         let grids = grid_generation();
         let kept = match self.kept.take().filter(|k| k.grids == grids && k.key.is(text, &ds.name, ds)) {
