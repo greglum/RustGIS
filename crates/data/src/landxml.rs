@@ -4,7 +4,7 @@
 //! Coordinates are northing, easting (and elevation), usually in a projected system: the file's
 //! `CoordinateSystem epsgCode`, or the one given, converts them to longitude/latitude; without
 //! either they're kept as they are and the report says so. Curves and spirals are drawn as chords
-//! between their points.
+//! between their points; an `IrregularLine` (a river bank, say) through every point of its list.
 //!
 //! The file is hostile: no DTD is read, the node count is capped, face and point counts are
 //! bounded, and anything that can't be read is skipped and counted.
@@ -17,8 +17,8 @@ use rustgis_geom::Coord;
 use crate::raster::Crs;
 use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
-#[cfg(test)]
 mod irregular;
+use irregular::{Listed, Lost, no_memory, push_apart, push_listed};
 
 /// LandXML file types (often plain `.xml`, read when its contents say so).
 pub const EXTENSIONS: &[&str] = &["landxml"];
@@ -121,6 +121,8 @@ fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_face
     // Point references (a Start or End) left out of a shape that is kept, unreadable or naming a
     // point that isn't there: geometry lost, not features, which `skipped` counts.
     let mut vertices = 0usize;
+    // What the shapes kept lost of an IrregularLine's list, said with the layer it is of.
+    let (mut parcels_lost, mut alignments_lost) = (Lost::default(), Lost::default());
 
     // Coordinate geometry points, by name too (parcels and alignments may refer to them).
     let mut points = Dataset::new(
@@ -153,23 +155,51 @@ fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_face
         }
         named.get(n.attribute("pntRef")?).copied()
     };
-    // The points along a CoordGeom: each Line, Curve or Spiral's start (and end).
-    // `unread` counts the point references (a Start or End) that can't be read.
-    let path = |cg: &Node, unread: &mut usize| -> Vec<Coord> {
+    // The points along a CoordGeom: each Line, Curve or Spiral's start (and end), and those of an
+    // IrregularLine's list between them.
+    let path = |cg: &Node, lost: &mut Lost| -> Result<Vec<Coord>> {
+        let segments = || cg.children().filter(|c| c.is_element() && matches!(local(c), "Line" | "Curve" | "Spiral" | "IrregularLine"));
+        // The lists are counted first, so the path's room is made once: for each Start and End,
+        // every point listed, and the one the caller closes a parcel's ring with.
+        let mut segs = Vec::new();
+        segs.try_reserve_exact(segments().count()).map_err(|_| no_memory())?;
+        let mut most = 1usize;
+        for seg in segments() {
+            let list = if local(&seg) == "IrregularLine" { Listed::of(&seg)? } else { None };
+            most = most.saturating_add(2).saturating_add(list.as_ref().map_or(0, |l| l.points()));
+            segs.push((seg, list));
+        }
         let mut pts: Vec<Coord> = Vec::new();
-        for seg in cg.children().filter(|c| c.is_element() && matches!(local(c), "Line" | "Curve" | "Spiral" | "IrregularLine")) {
+        pts.try_reserve_exact(most).map_err(|_| no_memory())?;
+        for (seg, list) in segs {
             // A curve's PI (where its tangents meet) is off the curve: its chord runs Start to End.
-            for k in ["Start", "End"] {
-                if let Some(n) = seg.children().find(|c| c.is_element() && local(c) == k) {
-                    match pt(&n) {
-                        Some(c) if pts.last() != Some(&c) => pts.push(c),
-                        Some(_) => {}
-                        None => *unread += 1,
-                    }
-                }
+            let [start, end] = ["Start", "End"].map(|k| {
+                let c = pt(&seg.children().find(|c| c.is_element() && local(c) == k)?);
+                lost.references += usize::from(c.is_none());
+                c
+            });
+            if let Some(c) = start {
+                push_apart(&mut pts, c);
+            }
+            if let Some(list) = list {
+                push_listed(&list, start, end, &mut pts, lost)?;
+            }
+            if let Some(c) = end {
+                push_apart(&mut pts, c);
             }
         }
-        pts
+        // Ends that two segments share, and points repeated or left out, leave room unused. More
+        // than a quarter of what is kept, and the points move to room of their own size, with the
+        // closing point's; without the memory for that they stay where they are.
+        let kept = pts.len() + 1;
+        if pts.capacity().saturating_sub(kept) > kept / 4 {
+            let mut exact = Vec::new();
+            if exact.try_reserve_exact(kept).is_ok() {
+                exact.extend_from_slice(&pts);
+                pts = exact;
+            }
+        }
+        Ok(pts)
     };
 
     let mut parcels = Dataset::new(
@@ -182,8 +212,8 @@ fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_face
             missing_parcels += 1;
             continue;
         };
-        let mut unread = 0usize;
-        let mut ring = path(&cg, &mut unread);
+        let mut lost = Lost::default();
+        let mut ring = path(&cg, &mut lost)?;
         if ring.first() != ring.last()
             && let Some(f) = ring.first().copied()
         {
@@ -193,7 +223,8 @@ fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_face
             skipped += 1;
             continue;
         }
-        vertices += unread;
+        vertices += lost.references;
+        parcels_lost.add(&lost);
         let area = p.attribute("area").and_then(|a| a.parse::<f64>().ok()).map(Value::Float).unwrap_or_default();
         let attr = |k: &str| p.attribute(k).map(|v| Value::Text(v.to_string())).unwrap_or_default();
         parcels.push_next(Some(Geometry::Polygon(vec![vec![ring]])), vec![attr("name"), area, attr("desc")]);
@@ -211,13 +242,14 @@ fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_face
             missing_alignments += 1;
             continue;
         };
-        let mut unread = 0usize;
-        let line = path(&cg, &mut unread);
+        let mut lost = Lost::default();
+        let line = path(&cg, &mut lost)?;
         if line.len() < 2 {
             skipped += 1;
             continue;
         }
-        vertices += unread;
+        vertices += lost.references;
+        alignments_lost.add(&lost);
         let num = |k: &str| a.attribute(k).and_then(|v| v.parse::<f64>().ok()).map(Value::Float).unwrap_or_default();
         alignments.push_next(
             Some(Geometry::Line(vec![line])),
@@ -348,12 +380,15 @@ fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_face
         Some(c) => Some((c.transformer().map_err(DataError::Format)?, c)),
         None => None,
     };
-    for mut ds in [points, parcels, alignments, faces] {
+    let none = Lost::default();
+    for (mut ds, lost) in [(points, &none), (parcels, &parcels_lost), (alignments, &alignments_lost), (faces, &none)] {
         if ds.features.is_empty() {
             continue;
         }
         // What the file as a whole said goes with its first layer only.
         let mut rep = if out.is_empty() { report.clone() } else { ReadReport::default() };
+        ds.zm_dropped |= lost.heights > 0;
+        rep.messages.extend(lost.notes(&ds.name));
         if let Some((t, c)) = &transformer {
             // Kept as the file holds them, in its system; counted where they have no place in
             // longitude/latitude.

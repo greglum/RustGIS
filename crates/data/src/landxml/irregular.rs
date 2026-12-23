@@ -1,4 +1,156 @@
-//! Tests of an `IrregularLine` (a river bank, say): the points of its list, and what is left out of them.
+//! An `IrregularLine` (a river bank, say): the points of its list, and what is left out of them.
+
+use std::borrow::Cow;
+
+use roxmltree::Node;
+use rustgis_geom::Coord;
+
+use super::local;
+use crate::loss::{LossCode, Note};
+use crate::{DataError, Result};
+
+/// What is left out of a shape's CoordGeom, or of a layer's shapes together.
+#[derive(Default)]
+pub(super) struct Lost {
+    /// Point references (a Start or End) that can't be read.
+    pub(super) references: usize,
+    /// Points of an IrregularLine's list that can't be read.
+    pub(super) listed: usize,
+    /// Shapes with elevations in an IrregularLine's list.
+    pub(super) heights: usize,
+}
+
+impl Lost {
+    /// Adds what one more shape lost.
+    pub(super) fn add(&mut self, shape: &Lost) {
+        self.references += shape.references;
+        self.listed += shape.listed;
+        self.heights += shape.heights;
+    }
+
+    /// What `layer` says of the lists of its shapes.
+    pub(super) fn notes(&self, layer: &str) -> Vec<Note> {
+        let mut notes = Vec::new();
+        if self.listed > 0 {
+            let what = if self.listed == 1 {
+                "IrregularLine point couldn't be read and was left out of its shape"
+            } else {
+                "IrregularLine points couldn't be read and were left out of their shapes"
+            };
+            notes.push(Note::loss(LossCode::DroppedGeometry, format!("{layer}: {} LandXML {what}", self.listed)));
+        }
+        if self.heights > 0 {
+            notes.push(Note::loss(LossCode::DroppedZm, format!("{layer}: {}", crate::zm_note(Some(self.heights as u64)))));
+        }
+        notes
+    }
+}
+
+/// The list of an IrregularLine: its text, and how many numbers of it make a point. One element can
+/// hold as many points as the file has room for, so the text stays in the document.
+pub(super) struct Listed<'a> {
+    text: Cow<'a, str>,
+    size: usize,
+    count: usize,
+}
+
+impl<'a> Listed<'a> {
+    /// Finds the list of `line` and counts its numbers, looking at Cancel.
+    pub(super) fn of(line: &Node<'a, '_>) -> Result<Option<Listed<'a>>> {
+        let list = line.children().filter(|c| c.is_element()).find_map(|c| match local(&c) {
+            "PntList2D" => Some((c, 2)),
+            "PntList3D" => Some((c, 3)),
+            _ => None,
+        });
+        let Some((list, size)) = list else { return Ok(None) };
+        let pieces = || list.children().filter(|t| t.is_text()).filter_map(|t| t.text());
+        let mut texts = pieces();
+        let text = match (texts.next(), texts.next()) {
+            (None, _) => Cow::Borrowed(""),
+            (Some(whole), None) => Cow::Borrowed(whole),
+            // A comment splits the text, maybe inside a number, so its pieces are joined.
+            _ => {
+                let mut joined = String::new();
+                joined.try_reserve_exact(pieces().map(str::len).sum::<usize>()).map_err(|_| no_memory())?;
+                for piece in pieces() {
+                    crate::progress::check()?;
+                    joined.push_str(piece);
+                }
+                Cow::Owned(joined)
+            }
+        };
+        let mut count = 0;
+        for (k, _) in text.split_whitespace().enumerate() {
+            if k.is_multiple_of(1 << 16) {
+                crate::progress::check()?;
+            }
+            count = k + 1;
+        }
+        Ok(Some(Listed { text, size, count }))
+    }
+
+    /// The most points the list adds to a path: none when its numbers don't make whole points.
+    pub(super) fn points(&self) -> usize {
+        if self.count.is_multiple_of(self.size) { self.count / self.size } else { 0 }
+    }
+}
+
+pub(super) fn no_memory() -> DataError {
+    DataError::Format("not enough memory for the points of a LandXML shape".into())
+}
+
+/// Adds a point to a path, unless it is the path's last one.
+pub(super) fn push_apart(path: &mut Vec<Coord>, c: Coord) {
+    if path.last() != Some(&c) {
+        path.push(c);
+    }
+}
+
+/// Adds the points of an IrregularLine's list to a path its Start was just added to:
+/// `northing easting` pairs (`PntList2D`), or triples with an elevation (`PntList3D`), which is
+/// dropped; one that isn't a finite number (`NaN`, `INF`) counts as none, as `nez` reads a
+/// Start's or End's. The schema says the list should repeat the Start and End; one with only the
+/// points between them reads the same, and which way it runs is judged by its first and last points
+/// that can be read. A list whose numbers don't make whole points is left out whole: one missing
+/// from it would put every point after it in the wrong place. The caller makes the path's room.
+pub(super) fn push_listed(list: &Listed, start: Option<Coord>, end: Option<Coord>, path: &mut Vec<Coord>, lost: &mut Lost) -> Result<()> {
+    if !list.count.is_multiple_of(list.size) {
+        lost.listed += list.count.div_ceil(list.size);
+        return Ok(());
+    }
+    let from = path.len();
+    let (mut first, mut heights) = (None, false);
+    let mut numbers = list.text.split_whitespace().map(|t| t.parse::<f64>().ok());
+    for k in 0..list.points() {
+        if k.is_multiple_of(1 << 16) {
+            crate::progress::check()?;
+        }
+        let (n, e) = (numbers.next().flatten(), numbers.next().flatten());
+        // A pair has no elevation, which reads as one that is `NaN`.
+        let z = if list.size == 3 { numbers.next().flatten() } else { Some(f64::NAN) };
+        match (n, e, z) {
+            (Some(n), Some(e), Some(z)) if n.is_finite() && e.is_finite() => {
+                heights |= z.is_finite();
+                let c = Coord::new(e, n);
+                first.get_or_insert(c);
+                push_apart(path, c);
+            }
+            _ => lost.listed += 1,
+        }
+    }
+    if heights {
+        lost.heights = 1;
+    }
+    // A list from the End to the Start is the same line written backwards. Its last point is the
+    // Start, which the path has already.
+    if first.is_some() && first == end && start != end && path.last() == start.as_ref() {
+        path.pop();
+        if let Some(listed) = path.get_mut(from..) {
+            listed.reverse();
+        }
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
