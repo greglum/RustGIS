@@ -22664,6 +22664,132 @@ mod tests {
         assert_eq!(rows, [(1.0, a.clone()), (2.0, a.clone()), (2.0, a), (3.0, Value::Null)]);
     }
 
+    /// Clip, Erase, Identity and Split test a point against each polygon, not only their union, whose
+    /// rounding moves a corner two of them share off a point there.
+    #[test]
+    fn a_point_on_a_corner_two_polygons_share_is_inside_them() {
+        let mut two = Dataset::new("two", GeometryType::Polygon, vec![Field::new("k", FieldType::Text), Field::new("z", FieldType::Text)]);
+        for (k, x0, x1) in [("west", -113.3, -113.2), ("east", -113.2, -113.1)] {
+            let ring = [(x0, 45.3), (x1, 45.3), (x1, 45.4), (x0, 45.4), (x0, 45.3)];
+            let square = Geometry::Polygon(vec![vec![ring.map(|(x, y)| Coord::new(x, y)).to_vec()]]);
+            two.push(Some(square), vec![Value::Text(k.into()), Value::Text("both".into())]);
+        }
+        // On the shared corner, inside the west square, on a corner of its own, and outside both.
+        let [shared, inside, own, outside] =
+            [(-113.2, 45.3), (-113.25, 45.35), (-113.3, 45.3), (-113.0, 45.35)].map(|(x, y)| Coord::new(x, y));
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![]);
+        for c in [shared, inside, own, outside] {
+            pts.push(Some(Geometry::Point(c)), vec![]);
+        }
+        let mut multi = Dataset::new("multi", GeometryType::Point, vec![]);
+        multi.push(Some(Geometry::MultiPoint(vec![shared, outside])), vec![]);
+        let m = Map(HashMap::from([("two".to_string(), two), ("pts".to_string(), pts), ("multi".to_string(), multi)]));
+        let run = |tool: &str, input: &str, with: &str| {
+            let out = layer(crate::run(tool, &m, &serde_json::json!({"input": input, with: "two"})).unwrap());
+            let k = |f: &Feature| f.attrs.first().cloned().unwrap_or(Value::Null);
+            out.features.iter().map(|f| (f.geometry.clone().unwrap(), k(f))).collect::<Vec<_>>()
+        };
+        let at = |c: Coord, k: &str| (Geometry::Point(c), if k.is_empty() { Value::Null } else { Value::Text(k.into()) });
+        let mut wrong = Vec::new();
+        for (tool, input, with, want) in [
+            ("clip", "pts", "clip", vec![at(shared, ""), at(inside, ""), at(own, "")]),
+            ("erase", "pts", "erase", vec![at(outside, "")]),
+            (
+                "identity",
+                "pts",
+                "overlay",
+                vec![at(shared, "west"), at(shared, "east"), at(inside, "west"), at(own, "west"), at(outside, "")],
+            ),
+            ("clip", "multi", "clip", vec![at(shared, "")]),
+            ("erase", "multi", "erase", vec![at(outside, "")]),
+            ("identity", "multi", "overlay", vec![at(shared, "west"), at(shared, "east"), at(outside, "")]),
+        ] {
+            let got = run(tool, input, with);
+            if got != want {
+                wrong.push(format!("{tool} of {input}: {got:?}, not {want:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // One layer of both squares.
+        let split = layers_of(crate::run("split", &m, &serde_json::json!({"input": "pts", "split": "two", "field": "z"})).unwrap());
+        let kept: Vec<_> = split.iter().flat_map(|d| d.features.iter().map(|f| f.geometry.clone().unwrap())).collect();
+        assert_eq!(kept, [shared, inside, own].map(Geometry::Point), "split");
+    }
+
+    /// Every corner of an uneven 8 x 8 grid of cells is in a cell, as points and as one multipoint:
+    /// Clip and Split keep them all, Erase none, and Identity has none outside.
+    #[test]
+    fn every_corner_of_a_grid_of_polygons_is_inside_it() {
+        let at = |i: i32, j: i32| {
+            Coord::new(
+                -113.0 + f64::from(i) * 0.3 + f64::from((i * 37 + j * 53) % 17) * 0.007,
+                45.0 + f64::from(j) * 0.3 + f64::from((i * 29 + j * 41) % 19) * 0.006,
+            )
+        };
+        let fields = vec![Field::new("k", FieldType::Integer), Field::new("z", FieldType::Text)];
+        let mut cells = Dataset::new("cells", GeometryType::Polygon, fields);
+        for (i, j) in (0..8).flat_map(|i| (0..8).map(move |j| (i, j))) {
+            let ring = vec![at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1), at(i, j)];
+            cells.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Int(i64::from(i * 8 + j)), Value::Text("all".into())]);
+        }
+        let corners: Vec<Coord> = (0..9).flat_map(|i| (0..9).map(move |j| at(i, j))).collect();
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![]);
+        for c in &corners {
+            pts.push(Some(Geometry::Point(*c)), vec![]);
+        }
+        let mut multi = Dataset::new("multi", GeometryType::Point, vec![]);
+        multi.push(Some(Geometry::MultiPoint(corners)), vec![]);
+        let m = Map(HashMap::from([("cells".to_string(), cells), ("pts".to_string(), pts), ("multi".to_string(), multi)]));
+        // The points a tool writes, in all its layers: all of them, or those in no cell (Identity's rows without a `k`).
+        let count = |tool: &str, input: &str, with: &str, in_none: bool| {
+            let out = crate::run(tool, &m, &serde_json::json!({"input": input, with: "cells", "field": "z"})).unwrap();
+            let out = if tool == "split" { layers_of(out) } else { vec![layer(out)] };
+            let of = |d: &Dataset| {
+                let rows = d.features.iter().filter(|f| !in_none || f.attrs.first() == Some(&Value::Null));
+                rows.map(|f| f.geometry.as_ref().map_or(0, Geometry::coord_count)).sum::<usize>()
+            };
+            out.iter().map(of).sum::<usize>()
+        };
+        let got = ["pts", "multi"].map(|i| {
+            [
+                count("clip", i, "clip", false),
+                count("split", i, "split", false),
+                count("erase", i, "erase", false),
+                count("identity", i, "overlay", true),
+            ]
+        });
+        assert_eq!(got, [[81, 81, 0, 0]; 2], "points kept by Clip and by Split, left by Erase, and in no cell of Identity");
+    }
+
+    /// Points on the border of two neighbours, one with a vertex more on it: the plane leaves a gap of a
+    /// rounding error between them, with some of the points in it, which their union closes.
+    #[test]
+    fn a_point_on_a_border_with_an_extra_vertex_is_kept() {
+        let at = |x: i32, y: i32| rustgis_geom::merc_to_lonlat(Coord::new(-12_579_000.0 + f64::from(x), 5_621_000.0 + f64::from(y)));
+        let mut two = Dataset::new("two", GeometryType::Polygon, vec![Field::new("z", FieldType::Text)]);
+        for ring in [
+            [(-500, 0), (0, 0), (150, 100), (-500, 100), (-500, 0)].as_slice(),
+            [(0, 0), (1000, 0), (1000, 100), (150, 100), (45, 30), (0, 0)].as_slice(),
+        ] {
+            two.push(Some(Geometry::Polygon(vec![vec![ring.iter().map(|(x, y)| at(*x, *y)).collect()]])), vec![Value::Text("both".into())]);
+        }
+        let border: Vec<Coord> = (0..=50).map(|n| at(3 * n, 2 * n)).collect();
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![]);
+        for c in &border {
+            pts.push(Some(Geometry::Point(*c)), vec![]);
+        }
+        let mut multi = Dataset::new("multi", GeometryType::Point, vec![]);
+        multi.push(Some(Geometry::MultiPoint(border)), vec![]);
+        let m = Map(HashMap::from([("two".to_string(), two), ("pts".to_string(), pts), ("multi".to_string(), multi)]));
+        let count = |tool: &str, input: &str| {
+            let out = crate::run(tool, &m, &serde_json::json!({"input": input, tool: "two", "field": "z"})).unwrap();
+            let out = if tool == "split" { layers_of(out) } else { vec![layer(out)] };
+            out.iter().flat_map(|d| &d.features).filter_map(|f| f.geometry().map(Geometry::coord_count)).sum::<usize>()
+        };
+        let got = ["clip", "split"].map(|tool| [count(tool, "pts"), count(tool, "multi")]);
+        assert_eq!(got, [[51; 2]; 2], "points kept by Clip and by Split");
+    }
+
     #[test]
     fn union_adds_the_overlay_left_uncovered() {
         let m = parcels_and_zones();
