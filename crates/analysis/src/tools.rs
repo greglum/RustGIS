@@ -10393,8 +10393,9 @@ fn merc_area_perimeter(mp: &MultiPolygon<f64>) -> (f64, f64) {
 /// given there, or is given beyond the poles, gets no measures, and is counted in a notice.
 ///
 /// A feature with nothing to measure gets no measures either, where 0 would read as one, and the
-/// notice counts it too: a feature with no geometry or an empty one, in a polygon or line layer
-/// one of another kind, and in a point layer one with no label point.
+/// notice counts it too: a feature with no geometry or an empty one; in a polygon or line layer,
+/// one of another kind; in a polygon layer, a polygon with a part that has vertices in its holes
+/// alone; in a point layer, one with no label point.
 fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     use geo::{Geodesic, Length};
     let ds = input(inp, p, "input")?;
@@ -10422,8 +10423,15 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
     let unmeasurable = std::sync::atomic::AtomicUsize::new(0);
     fn measurable<'a>(g: Option<&'a Geometry>, kind: GeometryType, unmeasurable: &std::sync::atomic::AtomicUsize) -> Option<&'a Geometry> {
         // Nothing to measure, and counted: no geometry, an empty one, or one of another kind than
-        // the `kind` a polygon or line layer measures.
-        let g = g.filter(|g| g.kind() == kind && g.coord_count() > 0);
+        // the `kind` a polygon or line layer measures. Nor a polygon with a part that has vertices
+        // in its holes alone: with no outer ring, its holes would measure as an area below 0.
+        let hollow = |g: &Geometry| match g {
+            Geometry::Polygon(parts) => {
+                parts.iter().any(|rings| rings.first().is_none_or(|outer| outer.is_empty()) && rings.iter().any(|r| !r.is_empty()))
+            }
+            _ => false,
+        };
+        let g = g.filter(|g| g.kind() == kind && g.coord_count() > 0 && !hollow(g));
         if g.is_none() {
             unmeasurable.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -10478,10 +10486,10 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
                     let Some(g) = measurable(ds.features.geometry(row), GeometryType::Polyline, &unmeasurable) else {
                         return Ok::<_, String>(None);
                     };
-                    Ok(counted(&to, g, &unplaced).map(|g| match &*g {
-                        Geometry::Line(parts) => parts.iter().map(|p| Geodesic.length(&lonlat_line(p))).sum::<f64>(),
-                        // (Only a line comes this far.)
-                        _ => 0.0,
+                    Ok(counted(&to, g, &unplaced).and_then(|g| match &*g {
+                        Geometry::Line(parts) => Some(parts.iter().map(|p| Geodesic.length(&lonlat_line(p))).sum::<f64>()),
+                        // Only a line comes this far: anything else has no length, not 0.
+                        _ => None,
                     }))
                 },
             )?;
@@ -10512,7 +10520,7 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
         let why = match ds.geometry_type {
             // (As the run was given them: a feature its caller couldn't give in longitude/latitude
             // comes without its geometry.)
-            GeometryType::Polygon => "no polygon to measure (no geometry, an empty polygon, or a point or line)",
+            GeometryType::Polygon => "no polygon to measure (no geometry, an empty polygon or one with no outer ring, or a point or line)",
             GeometryType::Polyline => "no line to measure (no geometry, an empty line, or a point or polygon)",
             _ => "no point (no geometry, or one with no label point)",
         };
@@ -16464,10 +16472,11 @@ mod tests {
         (rows.collect::<Vec<_>>(), told)
     }
 
-    /// A feature a polygon layer has nothing to measure for (no geometry, an empty polygon, a line
-    /// or a point) gets an empty area and perimeter, not 0, which a mean or a minimum would take
-    /// for a measure, and one coded notice counts them. The polygon beside them keeps its measures
-    /// to the bit, and a layer of polygons alone is told nothing of it.
+    /// A feature a polygon layer has nothing to measure for (no geometry, an empty polygon, a line,
+    /// a point or a polygon with no outer ring) gets an empty area and perimeter, not 0, which a
+    /// mean or a minimum would take for a measure, and one coded notice counts them. The polygon
+    /// beside them keeps its measures to the bit, and a layer of polygons alone is told nothing of
+    /// it.
     #[test]
     fn calculate_geometry_leaves_what_a_polygon_layer_cannot_measure_empty() {
         let c = Coord::new;
@@ -16476,14 +16485,17 @@ mod tests {
         let (area, perimeter) = ground_area_perimeter(&square);
         let measured = || vec![Value::Float(area / 1e6), Value::Float(perimeter / 1e3)];
         let empty = || vec![Value::Null, Value::Null];
-        let features = vec![Some(square.clone()), None, Some(Geometry::Polygon(vec![])), Some(line), Some(Geometry::Point(c(0.2, 0.3)))];
+        // A polygon with vertices in a hole alone has no outer ring: its hole is no area of its own.
+        let hollow = Geometry::Polygon(vec![vec![vec![], vec![c(0.0, 0.0), c(1.0, 0.0), c(0.0, 1.0), c(0.0, 0.0)]]]);
+        let unmeasured = [None, Some(Geometry::Polygon(vec![])), Some(line), Some(Geometry::Point(c(0.2, 0.3))), Some(hollow)];
+        let features = std::iter::once(Some(square.clone())).chain(unmeasured).collect();
         let (rows, told) = calculated("parcels", GeometryType::Polygon, features);
-        assert_eq!(rows, [measured(), empty(), empty(), empty(), empty()]);
+        assert_eq!(rows, [measured(), empty(), empty(), empty(), empty(), empty()]);
         assert_eq!(
             told,
             [
                 "Calculated geometry attributes for parcels",
-                "DroppedCalculationResult: Calculate Geometry Attributes: 4 feature(s) of parcels gave no polygon to measure (no geometry, an empty polygon, or a point or line), and weren't measured",
+                "DroppedCalculationResult: Calculate Geometry Attributes: 5 feature(s) of parcels gave no polygon to measure (no geometry, an empty polygon or one with no outer ring, or a point or line), and weren't measured",
             ]
         );
         let (rows, told) = calculated("parcels", GeometryType::Polygon, vec![Some(square)]);

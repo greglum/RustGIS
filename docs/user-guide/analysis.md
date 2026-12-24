@@ -785,7 +785,9 @@ beyond the poles (a latitude past ±90°), isn't measured, and a notice counts t
 A feature with nothing to measure gets empty values too, not 0, which a mean or a minimum would
 take for a measure, and the notice counts it (`dropped.calculation-result`): a feature with no
 geometry or an empty one, and in a polygon or line layer a feature of another kind (a line in a
-polygon layer, say). In a point layer a feature of another kind gets its label point, and one that has none is counted the same way.
+polygon layer, say) or a polygon with a part that has vertices in its holes alone. In a point
+layer a feature of another kind gets its label point, and one that has none is counted the same
+way.
 A ring through both poles can wind beyond one whole surface and bound no single
 region, and a ring looping around a pole whose two sides are each within 1% of half the Earth, or
 that winds around it more than 16 times, has no side to take. Calculate Geometry Attributes refuses such input, with the numbers of affected rings
