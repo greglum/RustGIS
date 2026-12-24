@@ -2552,33 +2552,81 @@ fn part(g: &Geometry, mask: &MultiPolygon<f64>, inside: bool) -> Option<Geometry
             let runs = parts.iter().flat_map(|p| p.split(crate::convert::not_finite)).map(crate::convert::ring);
             from_line(&mask.clip(&geo::MultiLineString::new(runs.collect()), !inside))
         }
-        Geometry::Point(_) | Geometry::MultiPoint(_) => {
-            let pts: &[Coord] = match g {
-                Geometry::Point(c) => std::slice::from_ref(c),
-                Geometry::MultiPoint(v) => v,
-                _ => &[],
-            };
-            // The poles the mask reaches, found at the first point at one.
-            let mut reached = None;
-            let kept: Vec<Coord> = pts
-                .iter()
-                .copied()
-                .filter(|c| {
-                    let m = crate::convert::to_plane(*c);
-                    // A point at a pole touches a mask that reaches the pole, whatever its
-                    // longitude.
-                    let at = reaches_poles(c.y, c.y);
-                    let touches = mask.intersects(&geo::Point::new(m.x, m.y))
-                        || ((at.0 || at.1) && meet_at_a_pole(at, *reached.get_or_insert_with(|| plane_poles(mask))));
-                    touches == inside
-                })
-                .collect();
-            match kept.len() {
-                0 => None,
-                1 => kept.first().map(|c| Geometry::Point(*c)),
-                _ => Some(Geometry::MultiPoint(kept)),
-            }
-        }
+        Geometry::Point(_) | Geometry::MultiPoint(_) => points_part(g, [mask], || Cow::Borrowed(mask), JointWhen::Never, inside),
+    }
+}
+
+/// When [`points_part`] looks for points in the union of the masks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JointWhen {
+    /// Before each mask: it is made already, or there are many points.
+    First,
+    /// Only for a point no mask holds, so it is seldom made.
+    Last,
+    /// There is one mask, its own union.
+    Never,
+}
+
+impl JointWhen {
+    /// For a point feature that meets several masks, whose union isn't made yet.
+    fn of(g: &Geometry) -> Self {
+        if matches!(g, Geometry::MultiPoint(_)) { Self::First } else { Self::Last }
+    }
+}
+
+/// [`part`] of a point feature for several masks together, `each` on its own and `joint`, their union:
+/// a point is inside when either holds it. The union alone can miss a point on a corner or an edge of
+/// its polygons, as it rounds where they meet, and each alone one in a gap that rounding closes. Only
+/// the points the first doesn't hold are looked for in the next. `None` when no point is left.
+fn points_part<'a, 'b>(
+    g: &Geometry,
+    each: impl IntoIterator<Item = &'a MultiPolygon<f64>>,
+    joint: impl FnOnce() -> Cow<'b, MultiPolygon<f64>>,
+    when: JointWhen,
+    inside: bool,
+) -> Option<Geometry> {
+    let pts: &[Coord] = match g {
+        Geometry::Point(c) => std::slice::from_ref(c),
+        Geometry::MultiPoint(v) => v,
+        _ => &[],
+    };
+    // Each point's place in the plane, worked out once for all the masks, and whether one holds it.
+    let mut placed: Vec<(Coord, bool)> = pts.iter().map(|c| (crate::convert::to_plane(*c), false)).collect();
+    let mut joint = (when != JointWhen::Never).then_some(joint);
+    if when == JointWhen::First
+        && let Some(joint) = joint.take()
+    {
+        hold_points(pts, &mut placed, &joint());
+    }
+    let some_left = |placed: &[(Coord, bool)]| placed.iter().any(|(_, held)| !held);
+    let mut each = each.into_iter();
+    while some_left(&placed)
+        && let Some(mask) = each.next()
+    {
+        hold_points(pts, &mut placed, mask);
+    }
+    if let Some(joint) = joint.filter(|_| some_left(&placed)) {
+        hold_points(pts, &mut placed, &joint());
+    }
+    let kept: Vec<Coord> = pts.iter().zip(placed).filter(|(_, (_, held))| *held == inside).map(|(c, _)| *c).collect();
+    match kept.len() {
+        0 => None,
+        1 => kept.first().map(|c| Geometry::Point(*c)),
+        _ => Some(Geometry::MultiPoint(kept)),
+    }
+}
+
+/// Marks the points of `pts` that `mask` holds, inside it or on its edge; `placed` as in [`points_part`].
+fn hold_points(pts: &[Coord], placed: &mut [(Coord, bool)], mask: &MultiPolygon<f64>) {
+    // The mask's box, for several points: `intersects` would work it out again for each.
+    let ext = (placed.len() > 1).then(|| merc_extent(mask));
+    // The poles the mask reaches, found at the first point at one.
+    let mut reached = None;
+    for (c, (m, held)) in pts.iter().zip(placed).filter(|(_, (_, held))| !*held) {
+        // A point at a pole touches a mask that reaches the pole, whatever its longitude.
+        let at = reaches_poles(c.y, c.y);
+        *held = (ext.is_none_or(|e| e.contains(*m)) && mask.intersects(&geo::Point::new(m.x, m.y)))
+            || ((at.0 || at.1) && meet_at_a_pole(at, *reached.get_or_insert_with(|| plane_poles(mask))));
     }
 }
 
@@ -3898,6 +3946,15 @@ fn clip_on_with_budget(
                         }
                         crossing = Cow::Owned(edge);
                     }
+                    if matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
+                        if near.len() == 1 {
+                            cache.big = None;
+                        }
+                        let when = if near.len() > 1 { JointWhen::of(g) } else { JointWhen::Never };
+                        let each = near.iter().filter_map(|&i| mask_polys.get(i).copied());
+                        let kept = points_part(g, each, || cache.union_of(&near, &mask_polys), when, true);
+                        return Ok(kept.map(|g| (g, false, false)));
+                    }
                     Ok(if let [i] = crossing.as_ref() {
                         cache.big = None;
                         masks.get(*i).and_then(|(m, _)| clip_part(&shape, g, m))
@@ -4284,6 +4341,10 @@ fn rest_outside(g: &Geometry, whole: &Geometry, hit: &[&Zone], own: &Geometry) -
     match hit {
         [] => Some((g.clone(), false)),
         [only] => cut_part(whole, own, &only.poly, false),
+        _ if matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) => {
+            let joint = || Cow::Owned(union_all(hit.iter().flat_map(|z| z.poly.0.iter())));
+            points_part(g, hit.iter().map(|z| &z.poly), joint, JointWhen::of(g), false).map(|g| (g, false))
+        }
         _ => cut_part(whole, own, &union_all(hit.iter().flat_map(|z| z.poly.0.iter())), false),
     }
 }
@@ -5039,6 +5100,15 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
                 |_, _, &(ai, li)| {
                     let own = located.get(li).and_then(|(r, _)| ds.features.geometry(*r));
                     let (Some(mask), Some(Some(g)), Some(own)) = (masks.get(ai), whole.get(li), own) else { return Ok::<_, String>(None) };
+                    if matches!(own, Geometry::Point(_) | Geometry::MultiPoint(_)) {
+                        // Of an area of several polygons, those whose extent, or a pole, the points meet.
+                        let ext = own.extent();
+                        let several = |polys: &&Vec<&Zone>| polys.len() > 1;
+                        let meets = |z: &&&Zone| z.ext.intersects(&ext) || meet_at_a_pole(poles(&ext), poles(&z.ext));
+                        let polys = batch.get(ai).map(|(_, polys, ..)| polys).filter(several).map_or(&[][..], Vec::as_slice);
+                        let each = polys.iter().filter(meets).map(|z| &z.poly);
+                        return Ok(points_part(own, each, || Cow::Borrowed(mask.as_ref()), JointWhen::First, true).map(|g| (g, false)));
+                    }
                     Ok(cut_part(g, own, mask, true))
                 },
             )?;
