@@ -164,8 +164,8 @@ loss_codes! {
     DroppedCells => (
         "dropped.cells",
         Dropped,
-        "Cells of a raster inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example.",
-        "Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster."
+        "Cells of a raster, or of a tessellation, inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example, and one past the latitudes a map projection reaches is another.",
+        "Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster. For a tessellation, choose a grid system that covers the globe (A5, H3 or S2), or a map projection that reaches the area."
     ),
     DroppedOverlap => (
         "dropped.overlap",
@@ -273,7 +273,7 @@ loss_codes! {
         "dropped.over-limit",
         Dropped,
         "RustGIS included only part of the data because it is past a size limit.",
-        "Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it."
+        "Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it. In Simulation, lower the rate or count, simulate fewer polygons at a time, or split multi-part and thin polygons first."
     ),
     DroppedGlyph => (
         "dropped.glyph",

@@ -794,7 +794,9 @@ fn draw_page(
             let lonlat = crate::view_lonlat(map, &view);
             let view_own = crate::view_own(map, &view);
             let scale = map.ground_res_at(&cam) / rustgis_geom::PIXEL_M;
-            map.sync_sources_in(&lonlat, view_own.as_ref(), scale, true, env);
+            // The distance the frame's draw reads label classes' `closest`/`farthest` against (#5507).
+            let distance = Some(crate::viewing_distance(map.ground_res_at(&cam), view.height));
+            map.sync_sources_in(&lonlat, view_own.as_ref(), scale, distance, true, env);
             #[cfg(test)]
             LEGEND_SYNCS.with(|n| n.set(n.get() + 1));
             let mut failed_source = None;
@@ -1219,7 +1221,7 @@ fn draw_page(
                         legend_headed(&mut pm, r, map, ((title, subtitle), *columns, *fit, rows), drawn, opts, ink, ppp);
                     let missing = missing && on_canvas;
                     pending.legends |= missing;
-                    // A fit still leaving rows out, for an export to say ([`unfitted_legends`]).
+                    // One leaving rows out, for an export to say ([`unfitted_legends`]).
                     if let Some(f) = fitted.filter(|f| on_canvas && !f.fits()) {
                         unfitted((e.id, &e.name), *fit, &f);
                     }
