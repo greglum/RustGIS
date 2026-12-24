@@ -435,3 +435,34 @@ fn a_view_says_unread_numbers_are_numbers() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A number a streamed view rounds is said as a number, not as a date-time with digits past the
+/// microsecond, which `Batch::rounded_dates` counts too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_view_says_rounded_numbers_are_numbers() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    let dir = folder("rounded-number-notice");
+    let path = dir.join("areas.gpkg");
+    let mut ds = Dataset::new("areas", GeometryType::Point, vec![Field::new("ha", FieldType::Integer)]);
+    ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![V::Int(1)]);
+    rustgis_data::io::write_path(&ds, &path).unwrap();
+    // 2^53 + 1 in a NUMERIC column, read as a decimal field, which can't hold it.
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute_batch("ALTER TABLE areas ADD COLUMN big NUMERIC DEFAULT 9007199254740993").unwrap();
+    drop(c);
+
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path, "stream": true})).unwrap();
+    let mark = s.notice_mark();
+    s.map_mut().sync_sources(&rustgis_geom::Extent::new(-1.0, -1.0, 1.0, 1.0), 1000.0, true);
+    s.notice_landed_rasters();
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("rounded")).collect();
+    assert_eq!(
+        said,
+        [
+            "areas: so far, 1 number was rounded to the nearest decimal number, changing digits before the point, as a decimal field doesn't keep more than 15 or 16 digits, in 'big' (Load All Features counts them all)"
+        ]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
