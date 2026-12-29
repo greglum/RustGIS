@@ -2751,6 +2751,74 @@ fn at_a_pole_of(mask: &MultiPolygon<f64>, c: Coord, reached: &mut Option<(bool, 
     (at.0 || at.1) && meet_at_a_pole(at, *reached.get_or_insert_with(|| plane_poles(mask)))
 }
 
+/// The masks [`points_part`] tests points against one by one.
+enum EachMask<'a, 'b, I> {
+    /// As they are; more points than [`PointMasks::WORTH`] look them up in one made for them.
+    Listed(I),
+    /// In one made already, for many features.
+    LookedUp(&'b PointMasks<'a>),
+}
+
+/// Masks by their boxes in the run's plane and the poles they reach, so a point is tested only
+/// against those it may be in.
+struct PointMasks<'a> {
+    masks: Vec<(&'a MultiPolygon<f64>, Extent)>,
+    index: ExtentIndex,
+    at_poles: AtPoles,
+}
+
+impl<'a> PointMasks<'a> {
+    /// The memory it takes for each mask, about, while it is made: the mask's box, its places at
+    /// the poles, and the index's working space ([`ExtentIndex`]).
+    const BYTES: usize = 128;
+    /// Up to this many points, going through every mask takes about as long as making this.
+    const WORTH: usize = 8;
+
+    fn new(masks: impl IntoIterator<Item = &'a MultiPolygon<f64>>) -> Result<Self, crate::control::Cancelled> {
+        let mut pace = crate::control::Pace::default();
+        let masks = masks.into_iter();
+        let mut boxed = Vec::with_capacity(masks.size_hint().0);
+        let mut reached = Vec::with_capacity(masks.size_hint().0);
+        for mask in masks {
+            // Its vertices are gone through twice.
+            if pace.stop(mask.coords_count().saturating_mul(2)) {
+                return Err(crate::control::Cancelled);
+            }
+            boxed.push((mask, merc_extent(mask)));
+            reached.push(plane_poles(mask));
+        }
+        let index = ExtentIndex::with_checks(boxed.iter().map(|(_, ext)| *ext), crate::control::check)?;
+        Ok(Self { masks: boxed, index, at_poles: AtPoles::new(reached) })
+    }
+
+    /// Leaves in `left` the points of `pts` that no mask holds, as [`leave_points`] does for one.
+    fn leave_points(
+        &self,
+        pts: &[Coord],
+        left: &mut Vec<(usize, Coord)>,
+        pace: &mut crate::control::Pace,
+    ) -> Result<(), crate::control::Cancelled> {
+        let mut stop = false;
+        left.retain(|&(i, m)| {
+            stop = stop || pace.stop(1);
+            if stop {
+                return true;
+            }
+            let at_a_pole = pts.get(i).is_some_and(|c| self.at_poles.any(crate::convert::reaches_poles(c.y, c.y)));
+            let held = at_a_pole
+                || self.index.any_candidate(&Extent::new(m.x, m.y, m.x, m.y), |n| {
+                    let Some((mask, ext)) = self.masks.get(n) else { return false };
+                    let near = ext.contains(m);
+                    stop = pace.stop(if near { mask.coords_count() } else { 1 });
+                    // A stop ends the search too.
+                    stop || (near && mask.intersects(&geo::Point::new(m.x, m.y)))
+                });
+            !held
+        });
+        if stop { Err(crate::control::Cancelled) } else { Ok(()) }
+    }
+}
+
 /// [`part`] of a point feature for several masks together, `each` on its own and `joint`, their
 /// union: a point is inside when any holds it. The union alone can miss a point on a corner or an
 /// edge of its polygons, as it rounds where they meet, and each alone one in a gap that rounding
@@ -2759,7 +2827,7 @@ fn at_a_pole_of(mask: &MultiPolygon<f64>, c: Coord, reached: &mut Option<(bool, 
 /// goes: one feature can have many points and meet many masks.
 fn points_part<'a, 'b>(
     g: &Geometry,
-    each: impl IntoIterator<Item = &'a MultiPolygon<f64>>,
+    each: EachMask<'a, '_, impl IntoIterator<Item = &'a MultiPolygon<f64>>>,
     joint: impl FnOnce() -> Cow<'b, MultiPolygon<f64>>,
     joint_first: bool,
     inside: bool,
@@ -2776,11 +2844,18 @@ fn points_part<'a, 'b>(
     if joint_first && let Some(joint) = joint.take() {
         leave_points(pts, &mut left, &joint(), &mut pace)?;
     }
-    for mask in each {
-        if left.is_empty() {
-            break;
+    match each {
+        _ if left.is_empty() => {}
+        EachMask::LookedUp(masks) => masks.leave_points(pts, &mut left, &mut pace)?,
+        EachMask::Listed(masks) if left.len() > PointMasks::WORTH => PointMasks::new(masks)?.leave_points(pts, &mut left, &mut pace)?,
+        EachMask::Listed(masks) => {
+            for mask in masks {
+                leave_points(pts, &mut left, mask, &mut pace)?;
+                if left.is_empty() {
+                    break;
+                }
+            }
         }
-        leave_points(pts, &mut left, mask, &mut pace)?;
     }
     if let Some(joint) = joint.filter(|_| !left.is_empty()) {
         leave_points(pts, &mut left, &joint(), &mut pace)?;
@@ -4146,7 +4221,7 @@ fn clip_on_with_budget(
                     if near.len() > 1 && matches!(&*g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
                         let each = near.iter().filter_map(|&i| mask_polys.get(i).copied());
                         let many = matches!(&*g, Geometry::MultiPoint(_));
-                        let kept = points_part(&g, each, || cache.union_of(&near, &mask_polys), many, true)?;
+                        let kept = points_part(&g, EachMask::Listed(each), || cache.union_of(&near, &mask_polys), many, true)?;
                         return Ok(kept.map(|g| (g, false, false)));
                     }
                     Ok(if let [i] = crossing.as_ref() {
@@ -4559,7 +4634,7 @@ fn rest_outside(
         [only] => cut_part(whole, own, &only.poly, false),
         _ if matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) => {
             let many = matches!(g, Geometry::MultiPoint(_));
-            points_part(g, hit.iter().map(|z| &z.poly), || Cow::Owned(union()), many, false)?.map(|g| (g, false))
+            points_part(g, EachMask::Listed(hit.iter().map(|z| &z.poly)), || Cow::Owned(union()), many, false)?.map(|g| (g, false))
         }
         _ => cut_part(whole, own, &union(), false),
     })
@@ -5261,8 +5336,15 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     let (largest_polygon, largest_line) = (largest_of(true), largest_of(false));
     let area_bytes = |polys: &[&Zone]| polys.iter().map(|z| kept_union_bytes(&[], &z.poly)).fold(0usize, usize::saturating_add);
     let largest_area = areas.iter().map(|(_, polys, ..)| area_bytes(polys)).max().unwrap_or(0);
+    // Points are looked up in an area's polygons too ([`PointMasks`]).
+    let points = needed.iter().any(|&li| located.get(li).is_some_and(|(r, _)| point(*r)));
     // Only an area of several polygons has its mask made (a union); one polygon's is borrowed.
-    let largest_union = areas.iter().filter(|(_, polys, ..)| polys.len() > 1).map(|(_, polys, ..)| area_bytes(polys)).max().unwrap_or(0);
+    let largest_union = areas
+        .iter()
+        .filter(|(_, polys, ..)| polys.len() > 1)
+        .map(|(_, polys, ..)| area_bytes(polys).saturating_add(if points { polys.len().saturating_mul(PointMasks::BYTES) } else { 0 }))
+        .max()
+        .unwrap_or(0);
     let threads_for = |n: usize, scratch: usize| {
         threads.unwrap_or_else(|| crate::parallel::threads_for_scratch(n, PARALLEL_FEATURES, scratch.saturating_mul(2)))
     };
@@ -5309,15 +5391,19 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     // The input features a part of which was written as the overlay gave it.
     let mut rounded = vec![false; located.len()];
     for batch in areas.chunks(mask_threads.saturating_mul(SPLIT_AREA_BATCH)) {
-        // The batch's masks: one area's polygon as it is, several unioned.
+        // The batch's masks: one area's polygon as it is, several unioned, and for points those
+        // several to look up.
         let masks = crate::parallel::try_map_each_on(
             batch,
             mask_threads,
             || (),
             |_, _, (_, polys, ..)| {
                 Ok::<_, String>(match polys.as_slice() {
-                    [only] => std::borrow::Cow::Borrowed(&only.poly),
-                    _ => std::borrow::Cow::Owned(union_all(polys.iter().flat_map(|z| z.poly.0.iter()))),
+                    [only] => (std::borrow::Cow::Borrowed(&only.poly), None),
+                    _ => (
+                        std::borrow::Cow::Owned(union_all(polys.iter().flat_map(|z| z.poly.0.iter()))),
+                        points.then(|| PointMasks::new(polys.iter().map(|z| &z.poly))).transpose()?,
+                    ),
                 })
             },
         )?;
@@ -5338,15 +5424,11 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
                 || (),
                 |_, _, &(ai, li)| {
                     let own = located.get(li).and_then(|(r, _)| ds.features.geometry(*r));
-                    let (Some(mask), Some(Some(g)), Some(own)) = (masks.get(ai), whole.get(li), own) else { return Ok::<_, String>(None) };
-                    if matches!(&*own, Geometry::Point(_) | Geometry::MultiPoint(_))
-                        && let Some((_, polys, ..)) = batch.get(ai)
-                        && polys.len() > 1
-                    {
-                        // Of the area's polygons, those whose extent, or a pole, the points meet.
-                        let ext = own.extent();
-                        let meets = |z: &&&Zone| z.ext.intersects(&ext) || meet_at_a_pole(poles(&ext), poles(&z.ext));
-                        let each = polys.iter().filter(meets).map(|z| &z.poly);
+                    let (Some((mask, each)), Some(Some(g)), Some(own)) = (masks.get(ai), whole.get(li), own) else {
+                        return Ok::<_, String>(None);
+                    };
+                    if let Some(each) = each.as_ref().filter(|_| matches!(&*own, Geometry::Point(_) | Geometry::MultiPoint(_))) {
+                        let each = EachMask::<std::iter::Empty<_>>::LookedUp(each);
                         return Ok(points_part(&own, each, || Cow::Borrowed(mask.as_ref()), true, true)?.map(|g| (g, false)));
                     }
                     Ok(cut_part(g, &own, mask, true))
@@ -23922,6 +24004,32 @@ mod tests {
         assert_eq!(count("erase", "multi"), 0, "points left by Erase of one multipoint");
     }
 
+    /// Looking points up among many polygons keeps those testing every polygon keeps: in several
+    /// that overlap, on their corners, in a box but not its polygon, and at a pole at any longitude.
+    #[test]
+    fn points_looked_up_among_polygons_are_those_in_any_of_them() {
+        let ring = |r: &[(f64, f64)]| Geometry::Polygon(vec![vec![r.iter().map(|&(x, y)| Coord::new(x, y)).collect()]]);
+        let diamond = |x: f64, y: f64| ring(&[(x - 3.0, y), (x, y - 3.0), (x + 3.0, y), (x, y + 3.0), (x - 3.0, y)]);
+        let mut areas: Vec<Geometry> = (0..64).map(|n| diamond(f64::from(n % 8) * 5.0, f64::from(n / 8) * 7.0)).collect();
+        areas.push(ring(&[(0.0, 80.0), (10.0, 80.0), (10.0, 90.0), (0.0, 90.0), (0.0, 80.0)]));
+        let masks: Vec<MultiPolygon<f64>> = areas.iter().map(|g| to_multipolygon(g).unwrap()).collect();
+        let grid = (-8..80).flat_map(|i| (-8..104).map(move |j| Coord::new(f64::from(i) * 0.5, f64::from(j) * 0.5)));
+        let pts: Vec<Coord> =
+            grid.chain([(120.0, 90.0), (120.0, -90.0), (5.0, 85.0), (20.0, 85.0)].map(|(x, y)| Coord::new(x, y))).collect();
+        let in_any = |c: Coord| masks.iter().any(|m| part(&Geometry::Point(c), m, true).is_some());
+        let (held, rest): (Vec<Coord>, Vec<Coord>) = pts.iter().partition(|c| in_any(**c));
+        let has = |v: &[Coord], x: f64, y: f64| v.contains(&Coord::new(x, y));
+        assert!(has(&held, 120.0, 90.0) && has(&rest, 120.0, -90.0), "one pole is reached, the other is not");
+        let made = PointMasks::new(&masks).unwrap();
+        let g = Geometry::MultiPoint(pts);
+        for (inside, want) in [(true, held), (false, rest)] {
+            for each in [EachMask::Listed(masks.iter()), EachMask::LookedUp(&made)] {
+                let got = points_part(&g, each, || Cow::Owned(MultiPolygon(vec![])), false, inside).unwrap();
+                assert!(got == Some(Geometry::MultiPoint(want.clone())), "inside: {inside}");
+            }
+        }
+    }
+
     /// One multipoint against many polygons stops on Cancel within the feature, not after it.
     #[test]
     fn points_against_many_polygons_stop_on_cancel() {
@@ -23932,14 +24040,19 @@ mod tests {
         let mask = MultiPolygon(vec![geo::Polygon::new(ring.into(), vec![])]);
         let at = rustgis_geom::merc_to_lonlat(Coord::new(0.75, 0.75));
         let g = Geometry::MultiPoint(vec![at; 500]);
-        let run = |control: &std::sync::Arc<crate::control::Control>| {
-            let none = || Cow::Owned(MultiPolygon(vec![]));
-            crate::run_under("Points", control, || points_part(&g, [&mask, &mask], none, false, true).map_err(String::from))
-        };
-        assert_eq!(run(&crate::control::Control::new()), Ok(None), "no polygon holds a point");
-        let stopped = crate::control::Control::cancelled_once_started();
-        assert!(run(&stopped).unwrap_err().contains("cancelled"));
-        assert_eq!(stopped.looked(), 1, "it stops at its first look");
+        let made = PointMasks::new([&mask, &mask]).unwrap();
+        // Looked up as they are made ready, or made ready before.
+        for before in [false, true] {
+            let run = |control: &std::sync::Arc<crate::control::Control>| {
+                let none = || Cow::Owned(MultiPolygon(vec![]));
+                let each = if before { EachMask::LookedUp(&made) } else { EachMask::Listed([&mask, &mask]) };
+                crate::run_under("Points", control, || points_part(&g, each, none, false, true).map_err(String::from))
+            };
+            assert_eq!(run(&crate::control::Control::new()), Ok(None), "no polygon holds a point");
+            let stopped = crate::control::Control::cancelled_once_started();
+            assert!(run(&stopped).unwrap_err().contains("cancelled"));
+            assert_eq!(stopped.looked(), 1, "it stops at its first look");
+        }
     }
 
     #[test]
