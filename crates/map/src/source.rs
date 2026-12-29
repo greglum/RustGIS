@@ -1454,12 +1454,16 @@ impl KindsSaid {
         }
     }
 
-    /// [`KindsSaid::mark`] for rounded values. Their note tells numbers from the rest, which it
-    /// calls date-times, so saying any of the rest says them all.
+    /// [`KindsSaid::mark`] for rounded values, as their note says them: numbers when a counted field
+    /// is one, and date-times for any other counted field or when none is counted.
     fn mark_rounded(&mut self, fields: &[rustgis_data::Field], counts: &[usize]) {
-        use rustgis_data::source::UnreadKind::{Dates, YesNo};
-        self.mark(fields, counts);
-        if self.has(Dates) || self.has(YesNo) {
+        use rustgis_data::source::UnreadKind::{Dates, Numbers, YesNo};
+        // The note leaves counts past the fields out of what it names.
+        let kinds = rustgis_data::source::unread_dates_kinds(fields, counts.get(..fields.len()).unwrap_or(counts));
+        if kinds.contains(&Numbers) {
+            self.0 |= Self::bit(Numbers);
+        }
+        if kinds != [Numbers] {
             self.0 |= Self::bit(Dates) | Self::bit(YesNo);
         }
     }
@@ -4872,8 +4876,17 @@ mod tests {
             [said(&[&[1, 0], &[3, 2], &[3, 4]]), said(&[&[0, 2], &[1, 3], &[3, 4]])],
             [[date_time.clone(), numbers.clone(), None], [numbers, date_time.clone(), None]]
         );
-        // The note calls whatever isn't a number a date-time, so a said date-time covers it.
-        assert_eq!(said(&[&[1, 0], &[0, 0, 5]]), [date_time, None]);
+        // The note calls whatever isn't a number a date-time, so either covers the other.
+        assert_eq!(said(&[&[1, 0], &[0, 0, 5]]), [date_time.clone(), None]);
+        let yes_no = "5 date-times were rounded to the microsecond, as more digits than that aren't kept, in 'ok'";
+        assert_eq!(said(&[&[0, 0, 5], &[1, 0]]), [Some(yes_no.to_string()), None]);
+        // A count past the fields is added to the numbers the note names: date-times aren't said yet.
+        let past = ROUNDED_NUMBERS.replace("2 numbers", "3 numbers");
+        assert_eq!(said(&[&[0, 2, 0, 1], &[1, 0]]), [Some(past), date_time.clone()]);
+        // Alone, the note calls it a date-time.
+        let alone = said(&[&[0, 0, 0, 1], &[1, 0], &[0, 2]]);
+        assert!(alone[0].as_ref().is_some_and(|text| text.starts_with("1 date-time was rounded")), "{alone:?}");
+        assert_eq!(alone[1..], [None, Some(ROUNDED_NUMBERS.to_string())]);
     }
 
     /// A copy that holds no window for a moment doesn't make the one it read before news again.
