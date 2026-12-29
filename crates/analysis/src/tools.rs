@@ -3058,14 +3058,20 @@ fn overlay_rounded_said(tool: &str, which: &str, lines: bool) -> rustgis_data::l
 }
 
 /// A Clip thread's work in progress for the largest feature's coordinates (`largest` bytes,
-/// `largest_polygon` for a polygon and `largest_line` for a line) and `candidates` masks it may
-/// meet, as [`clip_on`] says. Only a polygon's or a line's part gets its vertices put back (#4122,
-/// #4158), so a layer of points is charged as before.
-fn clip_feature_work(largest: usize, largest_polygon: usize, largest_line: usize, candidates: usize) -> usize {
+/// `largest_polygon` for a polygon, `largest_line` for a line and `largest_points` for points) and
+/// `candidates` masks it may meet, as [`clip_on`] says. Only a polygon's or a line's part gets its
+/// vertices put back (#4122, #4158); points are listed instead ([`points_left_bytes`]).
+fn clip_feature_work(largest: usize, largest_polygon: usize, largest_line: usize, largest_points: usize, candidates: usize) -> usize {
     largest
         .saturating_mul(2)
-        .saturating_add(putting_back_bytes(largest_polygon).max(line_kept_whole_bytes(largest_line)))
+        .saturating_add(putting_back_bytes(largest_polygon).max(line_kept_whole_bytes(largest_line)).max(points_left_bytes(largest_points)))
         .saturating_add(candidates.saturating_mul(std::mem::size_of::<usize>()))
+}
+
+/// The list [`points_part`] keeps of the points left, for a feature of `n` bytes of coordinates: 24
+/// bytes for each 16, beside the feature and its part.
+fn points_left_bytes(n: usize) -> usize {
+    n.saturating_add(n / 2)
 }
 
 /// A Clip line's work, for one of `n` bytes of coordinates (none for no line): its vertices put
@@ -4094,7 +4100,14 @@ fn clip_on_with_budget(
             .map(|g| coord_bytes(&g))
             .max()
             .unwrap_or(0);
-        let feature_work = clip_feature_work(largest(ds, input_rows), largest_polygon, largest_line, candidates);
+        let largest_points = input_rows
+            .iter()
+            .filter_map(|&r| ds.features.geometry(r))
+            .filter(|g| matches!(**g, Geometry::Point(_) | Geometry::MultiPoint(_)))
+            .map(|g| coord_bytes(&g))
+            .max()
+            .unwrap_or(0);
+        let feature_work = clip_feature_work(largest(ds, input_rows), largest_polygon, largest_line, largest_points, candidates);
         // As many threads as there could be, if no feature met several masks: they size the batches.
         let most_threads = threads_for(input_rows.len(), feature_work.saturating_add(largest_mask)).max(1);
         // Each feature is looked at twice: for the size of the masks it meets together, then to
@@ -5381,11 +5394,12 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
         })
         .max(1);
     // A part's work: the feature and its part, and the overlay's own copy of the mask, about; and
-    // for a polygon or a line, putting its vertices back (#4158).
+    // for a polygon or a line, putting its vertices back (#4158), or for points, the list of those left.
     let part_work = largest_feature
         .saturating_add(largest_area)
         .saturating_mul(2)
-        .saturating_add(putting_back_bytes(largest_polygon).max(line_putting_back_bytes(largest_line)));
+        .saturating_add(putting_back_bytes(largest_polygon).max(line_putting_back_bytes(largest_line)))
+        .saturating_add(if points { points_left_bytes(largest_feature) } else { 0 });
     let mut layers = Vec::new();
     let mut empty = 0usize;
     // The input features a part of which was written as the overlay gave it.
@@ -25597,18 +25611,20 @@ mod tests {
     }
 
     /// Clip charges a thread for putting a polygon's or a line's vertices back only when the layer
-    /// has one: a layer of points is sized as it was before.
+    /// has one, and points for the list of those left.
     #[test]
     fn clip_charges_putting_vertices_back_only_to_polygons() {
-        assert_eq!(clip_feature_work(1600, 0, 0, 3), 1600 * 2 + 3 * 8);
-        assert_eq!(clip_feature_work(1600, 800, 0, 3), 1600 * 2 + 800 * 6 + 400 + KEEP_WHOLE_COORDS * 136 + 3 * 8);
+        assert_eq!(clip_feature_work(1600, 0, 0, 0, 3), 1600 * 2 + 3 * 8);
+        // 100 points: the feature and its part, and 24 bytes for each of the points left.
+        assert_eq!(clip_feature_work(1600, 0, 0, 1600, 3), 1600 * 2 + 100 * 24 + 3 * 8);
+        assert_eq!(clip_feature_work(1600, 800, 0, 0, 3), 1600 * 2 + 800 * 6 + 400 + KEEP_WHOLE_COORDS * 136 + 3 * 8);
         // A line's vertices are put back too (#4158), without the validity check.
         // A line's check whether it can be kept whole (56 bytes a coordinate) outweighs putting its
         // vertices back (48).
-        assert_eq!(clip_feature_work(1600, 0, 1600, 3), 1600 * 2 + 100 * 56 + 3 * 8);
-        assert_eq!(clip_feature_work(16, 0, 160_000, 3), 16 * 2 + 10_000 * 56 + 3 * 8);
+        assert_eq!(clip_feature_work(1600, 0, 1600, 0, 3), 1600 * 2 + 100 * 56 + 3 * 8);
+        assert_eq!(clip_feature_work(16, 0, 160_000, 0, 3), 16 * 2 + 10_000 * 56 + 3 * 8);
         // Past the coordinates a line can be kept whole with, only putting its vertices back.
-        assert_eq!(clip_feature_work(16, 0, 320_000, 3), 16 * 2 + 320_000 * 3 + 3 * 8);
+        assert_eq!(clip_feature_work(16, 0, 320_000, 0, 3), 16 * 2 + 320_000 * 3 + 3 * 8);
     }
 
     /// Clips `input` by `mask` in a projected system's own plane, as for layers held in one.
