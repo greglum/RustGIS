@@ -28833,7 +28833,7 @@ mod tests {
             let mut place = |k: usize| {
                 let (x, y) = (random() * 0.3, lat + random() * high);
                 let to = Coord::new(x + 0.02 + random() * 0.2, y + (random() - 0.5) * high);
-                if k % 3 == 0 { Geometry::Point(Coord::new(x, y)) } else { Geometry::Line(vec![vec![Coord::new(x, y), to]]) }
+                if k.is_multiple_of(3) { Geometry::Point(Coord::new(x, y)) } else { Geometry::Line(vec![vec![Coord::new(x, y), to]]) }
             };
             let mut geoms: Vec<Geometry> = (0..150).map(&mut place).collect();
             geoms.extend_from_within(..30);
