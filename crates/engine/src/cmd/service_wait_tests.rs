@@ -75,3 +75,63 @@ fn a_command_that_waited_keeps_what_was_read_when_its_time_runs_out() {
         );
     }
 }
+
+/// A page whose server sends it on to another origin, which is busy: the second try starts at the
+/// page's own address again, and the login goes there only, never to the host it was sent on to.
+#[test]
+fn asking_again_past_a_redirect_sends_the_login_to_its_own_origin_only() {
+    use crate::render::rustgis_tiles::logins;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::{Arc, Mutex};
+
+    const KEY: &str = "synthetic-wait-key";
+    // Serves `answer` by the page asked for and how often it was; gives its address and whether each
+    // request carried the key.
+    fn origin(answer: impl Fn(&str, usize) -> String + Send + 'static) -> (String, Arc<Mutex<Vec<(String, bool)>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+        let log = asked.clone();
+        let run = move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let head: Vec<String> = BufReader::new(&stream).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                let target = head.first().and_then(|l| l.split_whitespace().nth(1)).unwrap_or_default().to_string();
+                let mut log = log.lock().unwrap();
+                let before = log.iter().filter(|(t, _)| *t == target).count();
+                log.push((target.clone(), head.iter().any(|l| l.contains(KEY))));
+                let _ = stream.write_all(answer(&target, before).as_bytes());
+            }
+        };
+        std::thread::Builder::new().spawn(run).unwrap();
+        (root, asked)
+    }
+    fn page(n: usize, next: Option<&str>) -> String {
+        let links: Vec<_> = next.map(|href| json!({"rel": "next", "href": href})).into_iter().collect();
+        let body = json!({"type": "FeatureCollection", "links": links, "features": [
+            {"type": "Feature", "id": n, "geometry": {"type": "Point", "coordinates": [n, 0]}, "properties": {"n": n}}]})
+        .to_string();
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+
+    let (other, at_other) = origin(|_, before| match before {
+        0 => "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        _ => page(1, None),
+    });
+    let (own, at_own) = origin(move |target, _| match target.contains("page=1") {
+        true => format!("HTTP/1.1 302 Found\r\nLocation: {other}/moved\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        false => page(0, Some("?page=1")),
+    });
+    let binding = logins::activate(&own, "synthetic-wait", logins::Method::Header("X-Key".into()), KEY, true).unwrap();
+    let url = logins::bind(&binding, &format!("{own}/collections/a/items")).unwrap();
+    let mut s = Session::new(crate::Project::default());
+    let read = super::download_layer(&mut s, "a", &url, 1 << 20, false, false);
+    assert!(logins::deactivate(&binding));
+    let Ok((super::Downloaded::Bytes(bytes), _)) = read else { panic!("{:?}", read.err()) };
+    let joined: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(joined["features"].as_array().map(Vec::len), Some(2), "{joined}");
+    let first = "/collections/a/items".to_string();
+    let second = format!("{first}?page=1");
+    assert_eq!(*at_own.lock().unwrap(), [(first, true), (second.clone(), true), (second, true)]);
+    assert_eq!(*at_other.lock().unwrap(), [("/moved".to_string(), false), ("/moved".to_string(), false)]);
+}
