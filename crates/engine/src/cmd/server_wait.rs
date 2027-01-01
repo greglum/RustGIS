@@ -1,6 +1,6 @@
 //! The wait a busy server asks for: a 429 or 503 whose `Retry-After` says, in seconds or as an
-//! HTTP date, when to come back. Shared by what asks once more then: `stac.download`, a service's
-//! feature pages read by a command, and the app's background reader of them.
+//! HTTP date, when to come back. `stac.download`, a command reading a service's feature pages and
+//! the app's background reader of them each ask once more then.
 
 use std::time::Duration;
 
@@ -16,7 +16,8 @@ pub fn short_wait(error: &str) -> Option<Duration> {
 }
 
 /// Waits for `wait` on the calling thread, looking at Cancel and at whether the request is still
-/// wanted: an error as soon as either stops it. Never for the window's thread, nor the browser's.
+/// wanted: an error as soon as either stops it. It doesn't check the thread: callers keep it off
+/// the window's.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn wait_out(wait: Duration) -> Result<(), String> {
     let until = web_time::Instant::now() + wait;

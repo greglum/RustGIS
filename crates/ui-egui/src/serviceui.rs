@@ -612,7 +612,7 @@ pub(crate) struct Landed {
 /// answer [`Pages`] asks for is fetched in the background and handed to it, until the collection
 /// is read; then it is added as the download it began as.
 pub struct PageRead {
-    landed: Landed,
+    pub(crate) landed: Landed,
     pages: Box<Pages>,
     /// The bytes the answers still to come may take (the download's budget, less the features
     /// read).
@@ -1133,12 +1133,13 @@ mod tests {
 
     /// A page a busy server refuses is asked for once more when it said, off the frame: neither the
     /// wait nor a page's own time limit gives it up meanwhile. Refused again, for the wait or as a
-    /// query it doesn't take, what was read is kept.
+    /// query it doesn't take, what was read is kept. The status bar's Cancel ends the wait, and
+    /// nothing is added.
     #[test]
     fn a_refused_feature_page_is_asked_for_again_when_its_server_says() {
         use rustgis_engine::render::rustgis_tiles::address::Origin;
         const LAYER: &str = "https://pages-busy.example/arcgis/rest/services/P/FeatureServer/0";
-        for (refusals, wait, asked, features) in [(1, 1, 2, 2), (2, 1, 2, 1), (3, 1, 2, 1), (1, 31, 1, 1)] {
+        for (refusals, wait, asked, features) in [(1, 1, 2, 2), (2, 1, 2, 1), (3, 1, 2, 1), (1, 31, 1, 1), (1, 30, 1, 0)] {
             let _turn = crate::fetching::turn();
             let log = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let hits = log.clone();
@@ -1171,17 +1172,27 @@ mod tests {
             )
             .unwrap();
             let until = web_time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut cancelled = false;
             while !app.ui.service_pages.is_empty() && web_time::Instant::now() < until {
                 poll_pages(&mut app, &egui::Context::default());
+                if features == 0 && app.ui.service_pages.first().is_some_and(|read| read.ask_at.is_some()) {
+                    let under_way = app.downloads_under_way();
+                    assert!(under_way.len() == 1 && under_way[0].shown.contains("pages-busy"), "{under_way:?}");
+                    app.cancel_download(under_way[0].id);
+                    assert!(app.ui.service_pages.is_empty() && !app.session.download_is_pending(under_way[0].id));
+                    assert!(app.session.notices.iter().any(|n| n.text.ends_with("cancelled")), "{:?}", app.session.notices);
+                    cancelled = true;
+                }
                 // As if asked long ago, past a page's own 10 seconds.
                 for read in app.ui.service_pages.iter_mut().filter(|read| read.ask_at.is_some()) {
                     read.asked = read.asked.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(read.asked);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the server's own wait is the case under test
             }
+            assert_eq!(cancelled, features == 0, "cancelled while it waited");
             assert_eq!(log.load(std::sync::atomic::Ordering::SeqCst), asked, "refused {refusals} times, {wait} s");
             let layer = app.session.map().layers.iter().find(|l| l.name == "Busy");
-            assert_eq!(layer.map(|l| l.dataset.features.len()), Some(features), "{:?}", app.dialogs.error);
+            assert_eq!(layer.map_or(0, |l| l.dataset.features.len()), features, "{:?}", app.dialogs.error);
             let lost = app.session.notices_since(0).iter().filter(|n| n.loss().is_some()).count();
             assert_eq!(lost, usize::from(features == 1), "refused {refusals} times, {wait} s");
         }

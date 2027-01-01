@@ -935,7 +935,8 @@ fn download_layer_with(
     // Run on the window's own thread, which draws nothing meanwhile, a refusal stands as it is.
     let may_wait = !s.on_window_thread;
     // Whether a wait a busy server asked for used some of the command's: a read that then runs out
-    // of it keeps what was read, with the notice, as one ended by that refusal does.
+    // of it, at that page or any later one, keeps what was read, with the notice, as one ended by
+    // that refusal does.
     let mut waited = false;
     let (downloaded, notes) = loop {
         let pages = match step {
