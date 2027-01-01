@@ -1137,6 +1137,7 @@ mod tests {
     /// nothing is added.
     #[test]
     fn a_refused_feature_page_is_asked_for_again_when_its_server_says() {
+        use egui_kittest::kittest::Queryable;
         use rustgis_engine::render::rustgis_tiles::address::Origin;
         const LAYER: &str = "https://pages-busy.example/arcgis/rest/services/P/FeatureServer/0";
         for (refusals, wait, asked, features) in [(1, 1, 2, 2), (2, 1, 2, 1), (3, 1, 2, 1), (1, 31, 1, 1), (1, 30, 1, 0)] {
@@ -1176,10 +1177,22 @@ mod tests {
             while !app.ui.service_pages.is_empty() && web_time::Instant::now() < until {
                 poll_pages(&mut app, &egui::Context::default());
                 if features == 0 && app.ui.service_pages.first().is_some_and(|read| read.ask_at.is_some()) {
-                    let under_way = app.downloads_under_way();
-                    assert!(under_way.len() == 1 && under_way[0].shown.contains("pages-busy"), "{under_way:?}");
-                    app.cancel_download(under_way[0].id);
-                    assert!(app.ui.service_pages.is_empty() && !app.session.download_is_pending(under_way[0].id));
+                    let id = app.ui.service_pages[0].landed.id;
+                    let mut h =
+                        egui_kittest::Harness::builder().allow_missing_glyphs().with_size(egui::vec2(1400.0, 800.0)).build_ui_state(
+                            |ui, app: &mut RustGisApp| {
+                                let ctx = ui.ctx().clone();
+                                app.logic(&ctx);
+                                app.ui(ui);
+                            },
+                            app,
+                        );
+                    h.run_steps(3);
+                    h.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").click();
+                    h.run_steps(2);
+                    assert!(h.query_by_role_and_label(egui::accesskit::Role::Button, "Cancel").is_none());
+                    app = h.into_state();
+                    assert!(app.ui.service_pages.is_empty() && !app.session.download_is_pending(id));
                     assert!(app.session.notices.iter().any(|n| n.text.ends_with("cancelled")), "{:?}", app.session.notices);
                     cancelled = true;
                 }

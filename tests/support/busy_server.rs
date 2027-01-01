@@ -12,7 +12,7 @@ use serde_json::json;
 
 /// Serves the three pages. `refusal` gives the answer's status line and `Retry-After` for a page
 /// and how often it was asked for before; an empty status never answers. With the address, how
-/// often each page was asked for.
+/// often each page was asked for. Its thread serves until the test process ends.
 pub fn serve(refusal: impl Fn(usize, usize) -> Option<(&'static str, &'static str)> + Send + 'static) -> (String, Arc<[AtomicUsize; 3]>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let root = format!("http://{}/collections/a/items", listener.local_addr().unwrap());
