@@ -69,6 +69,7 @@ pub mod report;
 pub mod s3;
 pub mod search;
 pub mod select;
+pub mod server_wait;
 pub mod service;
 pub mod service_added;
 pub mod session_script;
